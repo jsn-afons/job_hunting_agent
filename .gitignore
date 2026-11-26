@@ -9,6 +9,7 @@ htmlcov/
 dist/
 build/
 *.egg-info/
+.env
 
 # Personal data must never be committed: databases, resumes, browser profiles, evidence.
 *.db
