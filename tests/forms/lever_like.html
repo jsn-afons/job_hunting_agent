@@ -1,0 +1,73 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Practice: Lever-like</title><style>body{font-family:sans-serif;max-width:640px;margin:24px auto} .field,fieldset,.application-question{margin:12px 0} [role=listbox]{border:1px solid #999;margin:0;padding:0} [role=option]{list-style:none;padding:4px;cursor:pointer}</style></head><body>
+<h1>Backend Engineer</h1>
+<form id="application-form" action="thanks.html" method="get" novalidate>
+ <div class="application-question"><label>
+   <div class="application-label">Resume/CV <span class="required">✱</span></div>
+   <div class="application-field"><input id="resume-upload-input" name="resume" type="file" required style="opacity:0;position:absolute;width:1px;height:1px"></div>
+ </label></div>
+ <div class="application-question"><label><div class="application-label">Full name<span class="required">✱</span></div>
+   <div class="application-field"><input name="name" type="text" required></div></label></div>
+ <div class="application-question"><label><div class="application-label">Email<span class="required">✱</span></div>
+   <div class="application-field"><input name="email" type="email" required></div></label></div>
+ <div class="application-question"><label><div class="application-label">Phone</div>
+   <div class="application-field"><input name="phone" type="text"></div></label></div>
+ <div class="application-question"><label><div class="application-label">Current location<span class="required">✱</span></div>
+   <div class="application-field"><input id="location-input" name="location" type="text" required>
+   <input type="hidden" name="selectedLocation" id="selected-location"></div></label></div>
+ <div class="application-question"><label><div class="application-label">LinkedIn URL</div>
+   <div class="application-field"><input name="urls[LinkedIn]" type="text"></div></label></div>
+ <div class="application-question">
+   <div class="application-label">Which languages do you speak?<span class="required">✱</span></div>
+   <ul class="application-field">
+     <li><label><input type="checkbox" name="cards[a1][field0]" value="English" required> English</label></li>
+     <li><label><input type="checkbox" name="cards[a1][field0]" value="Spanish" required> Spanish</label></li>
+     <li><label><input type="checkbox" name="cards[a1][field0]" value="French" required> French</label></li>
+   </ul></div>
+ <div class="application-question"><label><input type="checkbox" name="consent" required> I agree to the privacy notice</label></div>
+ <div class="application-question"><label><div class="application-label">Additional information</div>
+   <div class="application-field"><textarea name="comments"></textarea></div></label></div>
+ <div class="h-captcha" data-sitekey="practice" data-size="invisible"></div>
+ <p id="errors" role="alert"></p>
+ <button type="submit" id="btn-submit">Submit application</button>
+</form>
+
+<script>
+// Practice-form behaviour. Offline: no external resources.
+function markInvalid(el){ el.setAttribute('aria-invalid','true'); }
+function validate(root){
+  let ok = true;
+  root.querySelectorAll('[aria-required="true"],[required]').forEach(el => {
+    if (el.getAttribute('aria-hidden') === 'true') return;
+    if (el.type === 'file') { if (!el.files.length) { markInvalid(el); ok = false; } return; }
+    if (el.type === 'radio' || el.type === 'checkbox') {
+      const group = root.querySelectorAll(`[name="${el.name}"]`);
+      if (![...group].some(g => g.checked)) { markInvalid(el); ok = false; } return;
+    }
+    if (el.getAttribute('role') === 'combobox') {
+      const v = document.getElementById(el.id + '-value');
+      if (!v || !v.textContent.trim()) { markInvalid(el); ok = false; } return;
+    }
+    if (!el.value.trim()) { markInvalid(el); ok = false; }
+  });
+  if (!ok) { document.getElementById('errors').textContent = 'This field is required'; }
+  return ok;
+}
+// React-select-like combobox: type to filter, click an option, the input clears and the
+// chosen text shows in a sibling div (that's how the real widget behaves).
+document.querySelectorAll('[role=combobox]').forEach(input => {
+  const list = document.getElementById(input.getAttribute('aria-controls'));
+  const value = document.getElementById(input.id + '-value');
+  const show = () => { list.hidden = false; input.setAttribute('aria-expanded','true');
+    const q = input.value.trim().toLowerCase();
+    list.querySelectorAll('[role=option]').forEach(o => { o.hidden = !!q && !o.textContent.toLowerCase().includes(q); }); };
+  input.addEventListener('focus', show); input.addEventListener('click', show); input.addEventListener('input', show);
+  list.querySelectorAll('[role=option]').forEach(o => o.addEventListener('click', () => {
+    value.textContent = o.textContent; input.value = ''; list.hidden = true;
+    input.setAttribute('aria-expanded','false'); }));
+});
+</script>
+<script>
+document.getElementById('application-form').addEventListener('submit', e => {
+  if (!validate(e.target)) e.preventDefault();
+});
+</script></body></html>

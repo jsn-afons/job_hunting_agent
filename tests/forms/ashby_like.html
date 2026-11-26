@@ -1,0 +1,69 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Practice: Ashby-like</title><style>body{font-family:sans-serif;max-width:640px;margin:24px auto} .field,fieldset,.application-question{margin:12px 0} [role=listbox]{border:1px solid #999;margin:0;padding:0} [role=option]{list-style:none;padding:4px;cursor:pointer}</style></head><body>
+<h1>Platform Engineer</h1>
+<div class="ashby-application-form-container" id="app">
+ <div class="field"><label for="_systemfield_name">Legal Name<span>*</span></label><input id="_systemfield_name" name="_systemfield_name" type="text" required></div>
+ <div class="field"><label for="_systemfield_email">Email<span>*</span></label><input id="_systemfield_email" name="_systemfield_email" type="email" required></div>
+ <div class="field"><label for="phone_1">Phone<span>*</span></label><input id="phone_1" name="phone_1" type="tel" required></div>
+ <div class="field"><span id="sms-label">SMS consent</span>
+   <div role="radiogroup" aria-labelledby="sms-label">
+     <label><input type="radio" name="smsConsent" value="yes"> Yes - I consent</label>
+     <label><input type="radio" name="smsConsent" value="no"> No - I do not consent</label>
+   </div></div>
+ <div class="field"><label for="_systemfield_resume">Resume<span>*</span></label>
+   <button type="button">Upload File</button>
+   <input id="_systemfield_resume" type="file" required style="display:none"></div>
+ <div class="field"><label for="essay_1">Please elaborate on your experience building software<span>*</span></label>
+   <textarea id="essay_1" name="essay_1" required></textarea></div>
+ <div class="field"><span id="auth-label">Are you authorized to work in the US?<span>*</span></span>
+   <div role="group" aria-labelledby="auth-label">
+     <button type="button" class="yesno">Yes</button><button type="button" class="yesno">No</button>
+   </div></div>
+ <div class="g-recaptcha" data-size="invisible"></div>
+ <textarea id="g-recaptcha-response-100000" name="g-recaptcha-response" style="display:none"></textarea>
+ <p id="errors" role="alert"></p>
+ <button type="button" class="ashby-application-form-submit-button" id="submit">Submit Application</button>
+</div>
+
+<script>
+// Practice-form behaviour. Offline: no external resources.
+function markInvalid(el){ el.setAttribute('aria-invalid','true'); }
+function validate(root){
+  let ok = true;
+  root.querySelectorAll('[aria-required="true"],[required]').forEach(el => {
+    if (el.getAttribute('aria-hidden') === 'true') return;
+    if (el.type === 'file') { if (!el.files.length) { markInvalid(el); ok = false; } return; }
+    if (el.type === 'radio' || el.type === 'checkbox') {
+      const group = root.querySelectorAll(`[name="${el.name}"]`);
+      if (![...group].some(g => g.checked)) { markInvalid(el); ok = false; } return;
+    }
+    if (el.getAttribute('role') === 'combobox') {
+      const v = document.getElementById(el.id + '-value');
+      if (!v || !v.textContent.trim()) { markInvalid(el); ok = false; } return;
+    }
+    if (!el.value.trim()) { markInvalid(el); ok = false; }
+  });
+  if (!ok) { document.getElementById('errors').textContent = 'This field is required'; }
+  return ok;
+}
+// React-select-like combobox: type to filter, click an option, the input clears and the
+// chosen text shows in a sibling div (that's how the real widget behaves).
+document.querySelectorAll('[role=combobox]').forEach(input => {
+  const list = document.getElementById(input.getAttribute('aria-controls'));
+  const value = document.getElementById(input.id + '-value');
+  const show = () => { list.hidden = false; input.setAttribute('aria-expanded','true');
+    const q = input.value.trim().toLowerCase();
+    list.querySelectorAll('[role=option]').forEach(o => { o.hidden = !!q && !o.textContent.toLowerCase().includes(q); }); };
+  input.addEventListener('focus', show); input.addEventListener('click', show); input.addEventListener('input', show);
+  list.querySelectorAll('[role=option]').forEach(o => o.addEventListener('click', () => {
+    value.textContent = o.textContent; input.value = ''; list.hidden = true;
+    input.setAttribute('aria-expanded','false'); }));
+});
+</script>
+<script>
+document.querySelectorAll('.yesno').forEach(b => b.addEventListener('click', () => {
+  document.querySelectorAll('.yesno').forEach(x => x.setAttribute('aria-pressed', 'false'));
+  b.setAttribute('aria-pressed', 'true'); }));
+document.getElementById('submit').addEventListener('click', () => {
+  if (validate(document.getElementById('app'))) location.href = 'thanks.html';
+});
+</script></body></html>

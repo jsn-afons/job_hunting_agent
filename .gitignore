@@ -1,0 +1,28 @@
+# Python and tooling
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# Personal data must never be committed: databases, resumes, browser profiles, evidence.
+*.db
+*.db-wal
+*.db-shm
+.jobhunt/
+profile/
+browser/
+evidence/
+plan.json
+mapping.json
+scores.json
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/

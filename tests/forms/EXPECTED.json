@@ -1,0 +1,50 @@
+{
+  "_comment": "Lead-owned. The exact snapshot each practice form must produce. Fields: [key, kind, label, required, options, multiple].",
+  "greenhouse_like.html": {
+    "captcha": "invisible", "login_wall": false, "code_prompt": false, "submit_found": true,
+    "fields": [
+      ["id:first_name", "text", "First Name", true, [], false],
+      ["id:last_name", "text", "Last Name", true, [], false],
+      ["id:email", "text", "Email", true, [], false],
+      ["id:phone", "text", "Phone", true, [], false],
+      ["id:resume", "file", "Resume/CV", false, [], false],
+      ["id:question_101", "combobox", "Do you require visa sponsorship?", true, ["Yes", "No"], false],
+      ["id:question_102", "textarea", "Why Example Co?", true, [], false],
+      ["id:question_103", "text", "Website", false, [], false],
+      ["name:question_104", "radio", "Are you open to relocation?", true, ["Yes", "No"], false]
+    ]
+  },
+  "greenhouse_like_nocaptcha.html": {
+    "captcha": "none", "login_wall": false, "code_prompt": false, "submit_found": true,
+    "fields": "same as greenhouse_like.html"
+  },
+  "lever_like.html": {
+    "captcha": "invisible", "login_wall": false, "code_prompt": false, "submit_found": true,
+    "fields": [
+      ["id:resume-upload-input", "file", "Resume/CV", true, [], false],
+      ["name:name", "text", "Full name", true, [], false],
+      ["name:email", "text", "Email", true, [], false],
+      ["name:phone", "text", "Phone", false, [], false],
+      ["id:location-input", "text", "Current location", true, [], false],
+      ["name:urls[LinkedIn]", "text", "LinkedIn URL", false, [], false],
+      ["name:cards[a1][field0]", "checkbox", "Which languages do you speak?", true, ["English", "Spanish", "French"], true],
+      ["name:consent", "checkbox", "I agree to the privacy notice", true, ["I agree to the privacy notice"], false],
+      ["name:comments", "textarea", "Additional information", false, [], false]
+    ]
+  },
+  "ashby_like.html": {
+    "captcha": "invisible", "login_wall": false, "code_prompt": false, "submit_found": true,
+    "fields": [
+      ["id:_systemfield_name", "text", "Legal Name", true, [], false],
+      ["id:_systemfield_email", "text", "Email", true, [], false],
+      ["id:phone_1", "text", "Phone", true, [], false],
+      ["name:smsConsent", "radio", "SMS consent", false, ["Yes - I consent", "No - I do not consent"], false],
+      ["id:_systemfield_resume", "file", "Resume", true, [], false],
+      ["id:essay_1", "textarea", "Please elaborate on your experience building software", true, [], false],
+      ["label:Are you authorized to work in the US?", "unknown", "Are you authorized to work in the US?", true, ["Yes", "No"], false]
+    ]
+  },
+  "login.html": {"captcha": "none", "login_wall": true, "code_prompt": false, "submit_found": true},
+  "code.html": {"captcha": "none", "login_wall": false, "code_prompt": true, "submit_found": true},
+  "visible_captcha.html": {"captcha": "visible", "login_wall": false, "code_prompt": false, "submit_found": true}
+}

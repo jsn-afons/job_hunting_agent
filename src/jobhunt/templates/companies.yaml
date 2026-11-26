@@ -1,0 +1,27 @@
+# Your trusted employers. jobhunt only reads job boards listed here.
+#
+# Before adding a company, open its careers_page yourself and check that it links to
+# the board below. A trusted platform (Greenhouse, Lever, Ashby) does not prove a
+# trusted employer: anyone can open a board there.
+#
+# name:          how the company shows up in jobhunt
+# platform:      greenhouse | lever | ashby
+# board:         the name in the board's link, e.g. job-boards.greenhouse.io/<board>
+# careers_page:  the employer's own careers page that links to that board
+# region:        optional, lever only: eu for jobs.eu.lever.co boards
+
+companies:
+  - name: Anthropic
+    platform: greenhouse
+    board: anthropic
+    careers_page: https://www.anthropic.com/careers
+
+  - name: Palantir
+    platform: lever
+    board: palantir
+    careers_page: https://www.palantir.com/careers/
+
+  - name: Ramp
+    platform: ashby
+    board: ramp
+    careers_page: https://ramp.com/careers
