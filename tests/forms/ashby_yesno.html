@@ -1,0 +1,37 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Practice: Yes/No buttons</title></head><body>
+<h1>Analyst</h1>
+<form id="f" onsubmit="window.submitted = true; return false">
+ <div data-field-path="q1">
+  <label class="_required_x ashby-application-form-question-title">Are you authorized to work here?</label>
+  <div class="ashby-application-form-input-yesno">
+   <button data-option="yes" aria-pressed="false">Yes</button><button data-option="no" aria-pressed="false">No</button>
+   <input type="checkbox" tabindex="-1" style="opacity:0;width:0;height:0" name="q1">
+  </div>
+ </div>
+ <div data-field-path="q2">
+  <label class="ashby-application-form-question-title">Location</label>
+  <div><input role="combobox" aria-expanded="false" autocomplete="off" id="" type="text"></div>
+  <ul role="listbox" style="display:none"></ul>
+ </div>
+ <button type="submit">Submit application</button>
+</form>
+<script>
+// Like Ashby: the pressed state lives on the button. These buttons have no type, so the browser
+// would submit the form on click unless something stops it.
+for (const b of document.querySelectorAll("button[data-option]")) {
+  b.addEventListener("click", () => {
+    for (const other of b.parentElement.querySelectorAll("button")) other.setAttribute("aria-pressed", String(other === b));
+  });
+}
+// Like Ashby's place search: options appear on typing; the choice lands in the input, a bit later.
+const box = document.querySelector("input[role=combobox]"), list = document.querySelector("ul[role=listbox]");
+const shut = () => { list.style.display = "none"; box.setAttribute("aria-expanded", "false"); };
+box.addEventListener("input", () => {
+  list.innerHTML = "";
+  if (!"springfield, illinois".startsWith(box.value.toLowerCase())) return shut();
+  const li = document.createElement("li"); li.setAttribute("role", "option"); li.textContent = "Springfield, Illinois";
+  li.addEventListener("click", () => { shut(); box.value = ""; setTimeout(() => { box.value = li.textContent; }, 300); });
+  list.appendChild(li); list.style.display = "block"; box.setAttribute("aria-expanded", "true");
+});
+</script>
+</body></html>

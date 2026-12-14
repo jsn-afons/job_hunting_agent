@@ -837,6 +837,11 @@ jobhunt apply fill ID [--timeout MIN]      # fill, then REVIEW: you click Submit
 jobhunt apply auto ID                      # fill, then the gate; prints every check
 jobhunt auto status | auto on | auto off   # 'on' needs an interactive terminal and a typed phrase
 jobhunt answers answer QID VALUE [--key K] [--scope S]  |  answers accept QID
+jobhunt resume master-propose FILE | master-accept | master-show   # section 16
+jobhunt resume tailor ID FILE | review ID | approve ID | drop ID | list
+jobhunt discover sponsors FILE | boards | show                # section 17
+jobhunt companies add NAME PLATFORM BOARD --careers-page URL
+jobhunt profile auth-set TYPE [--ends DATE] | auth-show           # section 18
 ```
 - `plan set` validates then copies to `<home>/plan.json`. `score save` validates (1-5 ints,
   reason 10-500 chars, max 50 entries) then `save_scores`.
@@ -844,5 +849,289 @@ jobhunt answers answer QID VALUE [--key K] [--scope S]  |  answers accept QID
   `I understand auto mode sends applications without me` and stores `auto_mode=on`.
   (An agent's shell is not a TTY; this is a speed bump, not a wall. The skill tells agents never to try.)
 - `apply fill` waits for the user (default 30 min), then prints the verdict.
-- The skill: `skill/SKILL.md` (the workflow and the rules for the agent) and
-  `skill/sites/{greenhouse,lever,ashby}.md` (what each form looks like, known widgets).
+- The skill: `src/jobhunt/skill/SKILL.md` (the workflow and the rules for the agent) and
+  `src/jobhunt/skill/sites/{greenhouse,lever,ashby}.md` (what each form looks like, known widgets).
+
+## 15. Onboarding through a coding agent (`onboard.py`, `agents.py`)
+
+```
+jobhunt onboard                            # read-only report: steps, done, next
+jobhunt companies keep-starter             # the example list is the list the user wants
+jobhunt skill install AGENT [--guard]      # claude codex cursor gemini antigravity copilot opencode
+jobhunt skill show [PAGE]                  # the playbook, for agents without a skills folder
+```
+- Progress is derived from real data, never from a saved "current step".
+- `onboard` creates nothing and always exits 0 for a readable setup.
+- Steps in order: skill*, home, resume, companies, plan, jobs, scores, answers, chrome*
+  (* optional: never blocks `complete`). Matches come before the application questions.
+- The unchanged example company list is not done until the user keeps it explicitly.
+- Required answers: first_name, last_name, email, phone, location, work_authorization_us,
+  needs_sponsorship, each non-blank. Other common keys never block.
+- The skill ships inside the package (`jobhunt/skill/`). Install writes a marker file and
+  refuses a folder (or symlink) without it. Running it again updates.
+- `--guard` (claude only, after the user agrees) appends deny rules to
+  `~/.claude/settings.json`: never removes or rewrites other settings, keeps a backup,
+  leaves a file it cannot parse untouched.
+- `AGENTS.md` (imported by `CLAUDE.md` and `GEMINI.md`) is the entry point before the
+  command is installed. `skill/onboarding.md` is the conversation guide.
+
+### Tests (tests/test_onboard.py O*, tests/test_agents.py G*)
+
+
+## 16. Master resume and tailored resumes (`master.py`)
+
+Why: one resume for every job wastes the user's real strengths. The AI may tailor a resume
+to each job, but only from facts the user has already approved. The CLI checks what it can
+(numbers, names, tools); the user's approval covers meaning.
+
+### 16.1 The master resume
+The master is the single source of truth, stored as `<home>/profile/master.json` (0600).
+```
+{"version": 1,
+ "name": "Ada Example", "contact": "Boston, MA | ada@example.com",   # contact optional
+ "summary": "optional, at most 600 characters",
+ "skills": ["Python", "FastAPI"],
+ "sections": [{"id": "experience", "title": "Experience",
+   "entries": [{"id": "e1", "heading": "Backend Developer, Acme", "subheading": "optional",
+                "dates": "2024-2025",
+                "bullets": [{"id": "e1b1", "text": "Built an invoice API in FastAPI used by 40 clients."}]}]}]}
+```
+- Ids are `[a-z0-9_]{1,40}` and unique across the whole file. Unknown keys are refused.
+  Limits: 12 sections, 30 entries per section, 12 bullets per entry, 80 skills; a bullet is 10
+  to 400 characters. Every error names its path, for example `sections[0].entries[1].id`.
+- **Grounding.** Every number and every capitalised name or tool in the master (and every skill)
+  must appear in the imported resume text. The AI cannot invent a fact while parsing.
+- **Updating.** The user imports a new resume (`profile import`), the AI parses it, and
+  `resume master-propose FILE` validates it, runs the grounding check against the NEW text,
+  saves it as `master.pending.json` and prints a diff by id: added, removed and changed
+  entries and bullets. The AI should keep the old ids for things that did not change.
+  Nothing replaces the master until `resume master-accept`, which first copies the old master
+  to `<home>/profile/master-history/master-<UTC time>.json`. The user says yes to the diff first.
+
+### 16.2 A tailored resume (one per job)
+The AI writes a variant file for one job. `resume tailor ID FILE` validates it:
+```
+{"version": 1, "job_id": 64, "summary": "optional",
+ "skills": ["Python"],                       # a subset of the master skills, in the order wanted
+ "sections": [{"id": "experience", "entries": [{"id": "e1", "bullets": [
+     {"from": ["e1b1"]},                                                  # kept word for word
+     {"from": ["e1b2", "e1b3"], "text": "Reworded line using only those facts."}]}]}]}
+```
+- Section, entry and bullet ids must exist in the master; a bullet's `from` ids must belong to
+  that same entry. Headings and dates always come from the master and cannot be changed.
+- Without `text`, the bullet must have exactly one `from` id and is copied verbatim.
+- With `text` (a rewording, 10 to 400 characters): every number and every capitalised word
+  (not the first word of a sentence) in it must appear in the cited bullets or the entry's
+  own heading or subheading. The skills list does not count: a bullet may not claim a tool
+  that the bullets it cites do not mention. A `summary` may use anything in the master.
+  Spelled-out numbers and meaning cannot be checked by code: that is what the user's review
+  is for. The review always lists every reworded line as before and after.
+- At most 40 bullets and 15 skills. Omitting sections, entries and bullets is allowed; the
+  review warns about omitted sections.
+- The variant is saved to `<home>/profile/variants/<job_id>/variant.json` as `pending`.
+  `resume review ID` prints the review. `resume approve ID` (only after the user says yes)
+  renders a one-column, plain-text PDF through Chrome (`Browser.render_pdf`, no network) named
+  `<Name>_Resume.pdf` in the same folder, and records `approved` with a hash of the variant.
+  `resume drop ID` removes it. `resume list` shows every variant and its status.
+
+### 16.3 Using it when applying
+`resume_for_job(home, job_id)` picks the file `apply fill` uploads:
+- no variant: the master's original file (as before);
+- a pending variant, or an approved one whose hash or PDF no longer matches: `ApplyError`
+  ("tailored resume for job N is not approved: run `resume review N`"). Never fall back
+  silently.
+- an approved variant: its PDF. The `ready` history note names the file that was uploaded.
+
+### 16.4 Planned next (not built in this change)
+- A third allowlist, `REFERENCE_HOSTS`, for read-only public data (government sponsor-history
+  files). Rules: GET only, same HTTPS and exact-host checks, never used to open a form or send
+  personal data, a bounded size cap, a safe parser. Each host needs a reason and a test, and
+  `test_no_phone_home` must accept it.
+- More job platforms, one at a time, each only if it has a public read API, needs no account to
+  apply, and has fixtures and tests. Never "any careers page".
+- Profile fields for work-authorization type and end date, E-Verify and sponsorship signals in
+  scoring, and employer discovery from sponsor data. The user confirms every employer.
+
+### Tests (tests/test_master.py, tests/test_cli.py additions, one browser test)
+- M1 a valid master parses; each rule above has a failing case that names its path.
+- M2 grounding: an invented number, tool or skill is refused; a real one passes.
+- M3 propose, diff, accept: pending saved, master replaced only on accept, old copy kept.
+- M4 variant rules: unknown id, foreign bullet, changed heading, missing `text` with two ids,
+  an invented number or tool in a rewording are all refused; a faithful rewording passes.
+- M5 states: pending, approved, edited after approval, dropped; `resume_for_job` and
+  `apply fill` refuse a pending or stale variant and use the approved PDF.
+- M6 (browser) the rendered PDF opens and its extracted text contains the chosen bullets and
+  none of the omitted ones. Files are 0600, folders 0700.
+
+## 17. Company discovery from sponsor data (`discover.py`)
+
+Why: a user may not know which employers are worth applying to. Government sponsor records
+show who has really filed visa paperwork, and for which jobs. Discovery turns that into
+candidate employers that have a board jobhunt can read. **The user confirms every employer;
+nothing is added to `companies.yaml` automatically.**
+
+### 17.1 Reading a sponsor file (local file, no network)
+- `discover sponsors FILE [--title PHRASE]... [--state XX]... [--top N]` reads a file the user
+  downloaded themselves. `.csv` uses the stdlib `csv` module. `.xlsx` uses `openpyxl` in
+  read-only mode (a new dependency, approved by the lead: the Labor Department files are Excel).
+  Limits: 500 MB file, 3,000,000 rows. Anything else: error.
+- Header names are matched loosely (case, spaces and underscores ignored) against known aliases
+  for: employer (required), job title, SOC title, case status, wage level (I-IV), worksite
+  state, decision date, visa class, and USCIS approval counts (initial + continuing).
+  If the employer column is missing the error lists the headers it did find.
+  The Labor Department names (`EMPLOYER_NAME`, `JOB_TITLE`, `SOC_TITLE`, `CASE_STATUS`
+  = Certified / Certified-Withdrawn / Denied / Withdrawn, `VISA_CLASS`, `WORKSITE_STATE`,
+  `PW_WAGE_LEVEL` = I-IV or N/A, `DECISION_DATE`) were checked against DOL's FY2024 Q1 record
+  layout. The USCIS Employer Data Hub names were NOT verified against a real file.
+- **What a row is:** a DOL row is a Labor Condition Application (LCA), a filing the employer
+  makes before the visa petition. It is evidence an employer hires foreign workers for that
+  job, not an approved visa and not a promise. A row counts as one filing even if it asks for
+  several workers (`TOTAL_WORKER_POSITIONS` is not used).
+- Rows are skipped when a visa class is present and is not exactly `H-1B`, or a case status is
+  present and is not exactly `Certified`.
+- Employer names are merged by a key: lowercase, punctuation removed, trailing legal words
+  (inc, incorporated, llc, pllc, corp, corporation, ltd, limited, co, company, lp, llp, plc, pbc) dropped.
+- A row "matches" when any `--title` phrase is in its job title or SOC title (case-insensitive);
+  with no phrases every row matches. A `--state` filter keeps only those worksite states.
+- Per employer: filings, matched filings, share of matched filings at wage level III or IV,
+  latest decision date, states, three most common matching titles.
+  `score = matched_filings * (1 + share_of_high_wage_levels / 2)`. It is a sort order, not a prediction.
+- The top 300 by score are saved to `<home>/discover/sponsors.json` (0600, folder 0700).
+  Nothing else from the file is kept.
+
+### 17.2 Finding boards (allowlisted hosts only)
+- `discover boards [--limit N]` (default 30) takes the top N saved sponsors that are not already
+  in `companies.yaml`. For each it tries up to two board names (the key joined, and the key
+  hyphenated) on each platform, using the existing adapters and `SafeClient`. No new host.
+- A 404 means "no board". Any other failure is counted and shown, not hidden. A board with no
+  open jobs is not a hit. Pauses between requests (`PAUSE`).
+- A hit is saved with evidence to `<home>/discover/candidates.json`: platform, board, open jobs,
+  how many match the title phrases, up to five matching titles, one job link, and the sponsor
+  facts above. `discover show` prints them.
+- A matching name is **not proof** it is the same company. The output says so.
+
+### 17.3 Adding an employer
+- `companies add NAME PLATFORM BOARD --careers-page URL [--region eu]` appends one entry to
+  `companies.yaml` after the same validation as loading the file (valid board name, https page,
+  no duplicate name or board). The file is checked after the change; on any error it is left
+  as it was. The caller must have the user's yes and the employer's own careers page, which
+  should link to that board.
+
+### Tests (tests/test_discover.py, tests/test_companies.py additions)
+- D1 CSV and xlsx files read; aliases, filters, merged employer names, wage-level share, score order.
+- D2 a file with no employer column fails and lists the headers it found; size and row limits.
+- D3 board guesses; a probe finds a board, ignores 404s, counts other errors, skips empty boards,
+  skips employers already listed; only allowlisted URLs are requested.
+- D4 `companies add` appends, refuses duplicates and bad input, and leaves the file untouched on failure.
+- D5 CLI flow through `main([...])`; results are files with private modes.
+
+## 18. Pay, sponsorship and work authorization (`signals.py`, `rank.py`, `store.py` v3)
+
+Why: for someone who needs a visa, "a good job" means pay that is high enough AND an employer
+who can sponsor. Both are in the posting text, so the tool reads them itself and the AI
+confirms or corrects them. Everything here is a reading of text, shown with its evidence, and
+can be wrong. It narrows the list; it never decides anything legal.
+
+### 18.1 Reading a posting (`signals.py`, pure functions)
+```python
+def extract_pay(text: str) -> Pay | None      # Pay(low, high, ranges, excerpt): yearly USD
+def extract_sponsorship(text: str) -> Sponsorship   # Sponsorship(verdict, evidence)
+```
+- **Pay.** Only an explicit dollar range counts (`$120,000 - $150,000`, `$120K-$150K`, `$60 to $80
+  per hour`). Hourly is multiplied by 2080. A range counts only if a pay word (salary,
+  compensation, pay, base, range, annual, wage, OTE) is within 150 characters before it, or a
+  unit (USD, per year, /year, annually, per hour, hourly) within 40 characters after it, and
+  no bonus/equity/stock/funding/revenue/valuation/signing word is within 40 characters before.
+  Not USD (CAD, EUR, GBP, AUD, MXN, INR, or a letter before the `$`), amounts followed by
+  M/B/million/billion, and yearly values outside 20,000 to 2,000,000 are ignored. With several
+  ranges the widest is used and `ranges` says how many.
+- **Sponsorship.** Sentences are classified one by one. A sentence counts only if it also has
+  a visa word (visa, sponsorship, immigration, H-1B, work authorization, work permit, green
+  card, authorized to work). "Sponsor" alone (as in sponsoring an event) does not count.
+  A refusal ("unable to sponsor", "do not sponsor", "without sponsorship", "no visa
+  sponsorship", "must not require sponsorship") is checked first and wins inside its sentence.
+  verdict: `yes` (only offers), `no` (only refusals), `mixed` (both appear: a hedge such as
+  "we sponsor, but not for every role"), `unknown` (nothing). `evidence` is the sentence(s),
+  at most 240 characters each.
+
+### 18.2 Facts the AI confirms (`store.py` schema 3)
+- New table `job_facts(job_id PRIMARY KEY REFERENCES jobs(id), pay_low, pay_high, sponsorship,
+  at)` (migration 2 to 3; nothing existing changes). `save_job_facts`, `get_job_facts`,
+  `all_job_facts`.
+- The score file may carry, per entry, optional `pay_low` and `pay_high` (whole yearly USD,
+  20,000 to 2,000,000, low at most high, both or neither) and `sponsorship` (`yes`, `no`,
+  `mixed`, `unknown`). Other unknown keys are still refused. The AI states only what the
+  posting says and quotes it in `reason`.
+- **Effective facts** for a job: for each field, the saved fact if there is one, else the reading
+  of the posting text. `job show` prints them with where they came from (posting or AI).
+
+### 18.3 The `value` part of the plan
+```
+"value": {"min_pay": 120000, "target_pay": 180000, "sponsorship": "prefer_yes"}
+```
+All optional. `target_pay` needs `min_pay` and must be higher. `sponsorship` is one of
+`ignore`, `exclude_no`, `prefer_yes`, `only_yes`.
+- Pay: known pay with `pay_high` below `min_pay` drops the job. Otherwise, with `target_pay`,
+  the score is multiplied by `1 + 0.5 * clamp((midpoint - min_pay) / (target_pay - min_pay), 0, 1)`
+  (1.0 at the minimum, 1.5 at the target). Unknown pay changes nothing and is shown as `?`.
+- Sponsorship: `exclude_no` drops `no`. `prefer_yes` drops `no` and multiplies `yes` by 1.25.
+  `only_yes` keeps only `yes`. `ignore` does nothing.
+- **Default.** If the plan has no `sponsorship` and the person needs sponsorship (the saved
+  answer `needs_sponsorship` is yes, or their work authorization type is a visa type), the
+  mode is `exclude_no`, and `search rank` says so. An explicit plan value always wins.
+- `search rank` applies this to ALL matching jobs before taking the top N, adds PAY and
+  SPONSOR columns, and reports how many jobs each rule dropped.
+
+### 18.4 Work authorization (`profile auth`)
+- `profile auth-set TYPE [--ends YYYY-MM-DD]` with TYPE one of `citizen`, `permanent_resident`,
+  `f1_opt`, `f1_stem_opt`, `h1b`, `other_visa`. Citizens and permanent residents take no end
+  date. It is saved in settings (`auth_type`, `auth_end`). `profile auth-show` prints the type,
+  the end date and the days left (time is injected), warns at 90 days or fewer, and when the
+  date has passed. For OPT types it reminds the person that time without a job counts against
+  them and to ask their school's international office (DSO); for `f1_stem_opt` it reminds that
+  the employer must be enrolled in E-Verify. `search rank` prints the same one-line status.
+- This is the person's own statement, never checked, and never a legal conclusion.
+
+### Tests (tests/test_signals.py, test_plan.py, test_rank.py, test_store.py, test_cli.py additions)
+- V1 pay: ranges in several formats; hourly; k suffix; ignored cases (bonus, funding, other
+  currency, millions, no context).
+- V2 sponsorship: yes, no, mixed (the real Anthropic sentence pair), unknown, the "sponsor an
+  event" trap, "do not require sponsorship".
+- V3 store: migration from schema 2 keeps data; facts saved, replaced and read back.
+- V4 score file: new fields validated, old files still work.
+- V5 plan `value` validation; rank: drops, multipliers, defaults, ties, unknowns unchanged.
+- V6 CLI flow: `profile auth`, `score save` with facts, `search rank` columns and drop report.
+
+
+## 19. Employer sponsor history (`discover.py`, `rank.py`)
+
+Why: posting text is often silent or hedged about sponsorship. The government record of
+filings is better evidence about the *employer*. It still is not a promise about *this job*.
+
+### 19.1 What is saved
+- `discover sponsors FILE` also saves `<home>/discover/history.json` (0600): for EVERY employer
+  in the file (before the `--title` and `--state` filters), `{name, filings, high_wage_share,
+  last_date}` keyed by `employer_key(name)`. `filings` counts all certified rows; the share is
+  wage level III or IV over all of them. Nothing else is kept. If there are more than 400,000
+  employers only the 400,000 with the most filings are kept, and the file says so.
+- `history.json` has `source` (the file name) so the person knows which year it came from.
+
+### 19.2 Using it
+- A job's employer is looked up by `employer_key(job.company)`, **exact key match only**.
+  No record means "no record", never "does not sponsor": the name may differ, or the file may
+  be a different year. It is shown as `none`.
+- `search rank` and `job show` show it: `HISTORY` is `N filings, last YYYY-MM` or `none`.
+  Strong history means 10 or more filings.
+- Rank effect, only when the sponsorship mode is `exclude_no`, `prefer_yes` or `only_yes`
+  (the person needs sponsorship): strong history multiplies the score by 1.15 and is noted.
+  Under `only_yes`, a job whose verdict is `mixed` or `unknown` is also kept when the employer
+  has strong history; a verdict of `no` is still dropped. Weak or no history never lowers a score.
+- A missing or unreadable `history.json` is not an error: rank works, and says once that
+  history is not loaded and how to load it.
+
+### Tests (tests/test_discover.py, test_rank.py, test_cli.py additions)
+- H1 history keeps employers the title filter hides; merged names; share and last date.
+- H2 file is private; the cap keeps the largest employers; missing file reads as empty.
+- H3 rank: strong history boost only in the three modes; `only_yes` keeps strong-history
+  `mixed`/`unknown` but not `no`; no record changes nothing.
+- H4 CLI: `discover sponsors` writes history; `search rank` and `job show` show the column.

@@ -1,0 +1,9 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Practice: slow send</title></head><body>
+<form id="f"><input type="text" name="n"><button type="button" id="go">Submit application</button></form>
+<script>
+// Like a single-page application form: no page load, the answer arrives a while after the click.
+document.getElementById("go").addEventListener("click", () => {
+  setTimeout(() => { document.body.innerHTML = "<h1>Thank you for applying</h1>"; }, 2500);
+});
+</script>
+</body></html>

@@ -1,0 +1,68 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Practice: React-select-like</title></head><body>
+<h1>Analyst</h1>
+<form id="f" onsubmit="return false">
+ <div class="field">
+  <label id="edu-label" for="edu">What is your highest level of education?<span>*</span></label>
+  <div class="control">
+   <div class="value-container">
+    <div class="single-value" id="edu-shown"></div>
+    <div class="input-container"><input id="edu" role="combobox" aria-expanded="false" aria-haspopup="true" type="text" autocomplete="off" aria-required="true"></div>
+   </div>
+   <ul role="listbox" id="edu-list" style="display:none;margin:0;padding:0"></ul>
+  </div>
+ </div>
+ <div class="field">
+  <label for="resume">Resume</label>
+  <div id="resume-slot"><input id="resume" type="file"></div>
+ </div>
+ <div class="field">
+  <label id="city-label" for="city">City<span>*</span></label>
+  <div class="control">
+   <div class="value-container">
+    <div class="single-value" id="city-shown"></div>
+    <div class="input-container"><input id="city" role="combobox" aria-expanded="false" aria-haspopup="true" type="text" autocomplete="off" aria-required="true"></div>
+   </div>
+   <ul role="listbox" id="city-list" style="display:none;margin:0;padding:0"></ul>
+  </div>
+ </div>
+ <button type="submit">Submit application</button>
+</form>
+<script>
+// Like React-select: the list opens on click, filters on typing by PLAIN text (so a straight
+// apostrophe finds nothing in an option written with a curly one), shows the choice in a
+// sibling of the input's wrapper, and closes.
+const OPTIONS = ["High School Diploma/GED", "Associate’s Degree", "Bachelor’s Degree or Equivalent", "Master’s Degree or Equivalent"];
+const input = document.getElementById("edu"), list = document.getElementById("edu-list"), shown = document.getElementById("edu-shown");
+function render(filter) {
+  list.innerHTML = "";
+  for (const text of OPTIONS.filter(o => o.toLowerCase().includes((filter || "").toLowerCase()))) {
+    const li = document.createElement("li"); li.setAttribute("role", "option"); li.textContent = text;
+    li.addEventListener("click", () => { shown.textContent = text; input.value = ""; close(); });
+    list.appendChild(li);
+  }
+}
+function open() { render(input.value); list.style.display = "block"; input.setAttribute("aria-expanded", "true"); }
+function close() { list.style.display = "none"; input.setAttribute("aria-expanded", "false"); }
+input.addEventListener("click", open);
+input.addEventListener("input", open);
+input.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
+// Like Greenhouse: choosing a file REPLACES the input with a "file attached" display.
+document.getElementById("resume").addEventListener("change", (e) => {
+  const name = e.target.files[0].name;
+  document.getElementById("resume-slot").innerHTML = '<div class="chip"><span>' + name + '</span><button type="button">Remove</button></div>';
+});
+// A SEARCH box: nothing is offered until you type, and only a prefix of the full place name finds
+// it. "Springfield, IL" finds it; "Springfield, IL, USA" finds nothing.
+const PLACE = "Springfield, Illinois, United States";
+const city = document.getElementById("city"), cityList = document.getElementById("city-list"), cityShown = document.getElementById("city-shown");
+city.addEventListener("input", () => {
+  cityList.innerHTML = "";
+  if (city.value && PLACE.toLowerCase().startsWith(city.value.toLowerCase())) {
+    const li = document.createElement("li"); li.setAttribute("role", "option"); li.textContent = PLACE;
+    li.addEventListener("click", () => { cityShown.textContent = PLACE; city.value = ""; cityList.style.display = "none"; city.setAttribute("aria-expanded", "false"); });
+    cityList.appendChild(li);
+    cityList.style.display = "block"; city.setAttribute("aria-expanded", "true");
+  } else { cityList.style.display = "none"; city.setAttribute("aria-expanded", "false"); }
+});
+</script>
+</body></html>

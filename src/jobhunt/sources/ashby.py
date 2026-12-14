@@ -49,6 +49,10 @@ def _parse_entry(company: Company, index: int, entry: Any) -> Job | None:
 
     canonical = f"https://jobs.ashbyhq.com/{company.board}/{external_id}"
     description = entry.get("descriptionPlain")
+    text = description.strip() if isinstance(description, str) else ""
+    pay = _compensation_line(entry)
+    if pay:  # at the end, so the description still starts with the posting's own words
+        text = f"{text}\n\nCompensation: {pay}".strip()
     is_remote = entry.get("isRemote")
     return Job(
         source=PLATFORM,
@@ -61,9 +65,22 @@ def _parse_entry(company: Company, index: int, entry: Any) -> Job | None:
             entry.get("applyUrl"), company, _APPLY_HOSTS, f"{canonical}/application"
         ),
         posted_at=to_utc_iso(entry.get("publishedAt")),
-        description=description.strip() if isinstance(description, str) else "",
+        description=text,
         remote=is_remote if isinstance(is_remote, bool) else None,
     )
+
+
+def _compensation_line(entry: dict[str, Any]) -> str:
+    """The pay summary Ashby gives in its own field, if the employer chose to show it.
+
+    Ashby keeps pay out of the description text, so without this the pay would be lost.
+    """
+    if entry.get("shouldDisplayCompensationOnJobPostings") is not True:
+        return ""
+    compensation = entry.get("compensation")
+    if not isinstance(compensation, dict):
+        return ""
+    return clean(compensation.get("scrapeableCompensationSalarySummary"))
 
 
 def fetch(company: Company, client: JsonGetter) -> list[Job]:

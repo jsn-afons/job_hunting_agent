@@ -15,8 +15,9 @@ from typing import Any
 
 import pytest
 from conftest import CHROME_OFFLINE_ARGS
+from test_master import MASTER, RESUME_TEXT, fake_render, variant
 
-from jobhunt import apply, gate
+from jobhunt import apply, gate, master
 from jobhunt.apply import ApplyError
 from jobhunt.hosts import BlockedURL
 from jobhunt.models import Company, FillOutcome, FormField, FormSnapshot, Job
@@ -893,3 +894,97 @@ def test_ap6_end_to_end_on_the_practice_form(
     assert sent.evidence is not None
     png = Path(sent.evidence)
     assert png.exists() and png.with_suffix(".txt").exists()
+
+
+# ---------------------------------------------------------------- AP7: tailored resumes
+
+
+def with_master(w: World) -> None:
+    """Give the world a master resume (the job's own resume.pdf stays as the original)."""
+    (w.home / "profile" / "resume.txt").write_text(RESUME_TEXT, encoding="utf-8")
+    master.propose_master(w.home, copy.deepcopy(MASTER))
+    master.accept_master(w.home, lambda: T0)
+
+
+def test_ap7_a_pending_tailored_resume_stops_the_fill_before_the_browser_opens(
+    world: World,
+) -> None:
+    to_preparing(world)
+    with_master(world)
+    master.save_variant(world.home, variant(world.job_id))
+    browser = FakeBrowser()
+    with pytest.raises(ApplyError, match="not approved"):
+        apply.fill(world.store, world.home, world.job_id, browser)
+    assert browser.calls == []
+    assert world.store.state(world.job_id) == "preparing"
+
+
+def test_ap7_an_approved_tailored_resume_is_the_file_that_is_uploaded(world: World) -> None:
+    to_preparing(world)
+    with_master(world)
+    master.save_variant(world.home, variant(world.job_id))
+    pdf = master.approve_variant(world.home, world.job_id, fake_render, lambda: T0)
+    browser = FakeBrowser()
+    result = apply.fill(world.store, world.home, world.job_id, browser)
+    assert result.state == "ready"
+    assert ("upload", "id:resume", pdf) in browser.calls
+    notes = [h["note"] for h in world.store.history(world.job_id)]
+    assert any("resume: Ada_Example_Resume.pdf" in n for n in notes)
+
+
+def test_ap7_a_tailored_resume_for_another_job_changes_nothing(world: World) -> None:
+    to_preparing(world)
+    with_master(world)
+    master.save_variant(world.home, variant(world.job_id + 100))
+    browser = FakeBrowser()
+    apply.fill(world.store, world.home, world.job_id, browser)
+    assert ("upload", "id:resume", world.home / "profile" / "resume.pdf") in browser.calls
+
+
+# ---- embed fallback for Greenhouse jobs that redirect to the employer's own site ---------------
+
+
+class RedirectingBrowser(FakeBrowser):
+    """Refuses the normal posting URL the way the real browser does when a redirect leaves."""
+
+    def open(self, url: str) -> None:
+        super().open(url)
+        if "/embed/" not in url:
+            raise BlockedURL(f"{url} redirected to a blocked URL: https://www.example.com/x")
+
+
+def test_a20_embed_url_is_built_from_a_greenhouse_posting() -> None:
+    from jobhunt.apply import greenhouse_embed_url
+
+    url = "https://job-boards.greenhouse.io/brex/jobs/8980161002"
+    assert greenhouse_embed_url(url) == (
+        "https://job-boards.greenhouse.io/embed/job_app?for=brex&token=8980161002"
+    )
+    assert greenhouse_embed_url(url + "?gh_jid=1") == greenhouse_embed_url(url)
+    assert greenhouse_embed_url("https://jobs.lever.co/palantir/abc") is None
+    assert greenhouse_embed_url("https://evil.example.com/brex/jobs/1") is None
+
+
+def test_a20_redirecting_greenhouse_job_falls_back_to_the_embed_form() -> None:
+    from jobhunt.apply import open_form
+
+    browser = RedirectingBrowser()
+    job = {"id": 1, "apply_url": "https://job-boards.greenhouse.io/brex/jobs/55"}
+    open_form(browser, job)
+    opened = [c[1] for c in browser.calls if c[0] == "open"]
+    assert opened == [
+        "https://job-boards.greenhouse.io/brex/jobs/55",
+        "https://job-boards.greenhouse.io/embed/job_app?for=brex&token=55",
+    ]
+
+
+def test_a20_a_normal_job_opens_once_and_other_platforms_still_fail() -> None:
+    from jobhunt.apply import open_form
+
+    plain = FakeBrowser()
+    open_form(plain, {"id": 1, "apply_url": "https://job-boards.greenhouse.io/brex/jobs/55"})
+    assert [c for c in plain.calls if c[0] == "open"] == [
+        ("open", "https://job-boards.greenhouse.io/brex/jobs/55")
+    ]
+    with pytest.raises(BlockedURL):  # no embed form exists for Lever: the refusal stands
+        open_form(RedirectingBrowser(), {"id": 2, "apply_url": "https://jobs.lever.co/x/abc"})

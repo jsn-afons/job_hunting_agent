@@ -134,6 +134,10 @@ _SNAPSHOT_JS = r"""
     if (byIds) return byIds;
     const aria = collapse(el.getAttribute('aria-label'));
     if (aria) return aria;
+    // Ashby's search boxes have a title in the same entry, not linked to the input.
+    const entry = el.closest('[data-field-path]');
+    const title = entry && entry.querySelector('label.ashby-application-form-question-title');
+    if (title && textWithoutControls(title)) return textWithoutControls(title);
     const box = el.parentElement && el.parentElement.closest('div,fieldset,li');
     if (box) {
       const before = [...box.querySelectorAll('label,legend')].filter(
@@ -250,8 +254,14 @@ _SNAPSHOT_JS = r"""
     keysSeen.set(key, n);
     return n === 1 ? key : key + '#' + n;
   };
+  // Some sites (Ashby) put a random UUID in a control's name that changes on every page load.
+  // A key built from it would differ between two visits to the same form, so such a control is
+  // keyed by its question text instead.
+  const RANDOM_NAME = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+  const nameKey = (name, label) =>
+    RANDOM_NAME.test(name) && label ? 'label:' + label : 'name:' + name;
   const keyFor = (el, label) =>
-    el.id ? 'id:' + el.id : el.name ? 'name:' + el.name : 'label:' + label;
+    el.id ? 'id:' + el.id : el.name ? nameKey(el.name, label) : 'label:' + label;
 
   const addField = (key, kind, label, required, options, multiple, elements) => {
     const finalKey = uniqueKey(key);
@@ -264,13 +274,33 @@ _SNAPSHOT_JS = r"""
     fields.push({ key: finalKey, kind, label, required, options, multiple });
   };
 
+  const YESNO = '.ashby-application-form-input-yesno';
   const doneGroups = new Set();
   const candidates = root.querySelectorAll(
-    'input,select,textarea,[role=combobox],[role=group],[role=radiogroup]'
+    'input,select,textarea,[role=combobox],[role=group],[role=radiogroup],' + YESNO
   );
   for (const el of candidates) {
     const tag = el.tagName.toLowerCase();
     const role = el.getAttribute('role');
+
+    // Ashby draws a Yes/No question as two plain buttons: read it as one radio question.
+    if (el.matches(YESNO)) {
+      const buttons = [...el.querySelectorAll('button[data-option]')].filter(isRendered);
+      const entry = el.closest('[data-field-path]') || el.parentElement;
+      const title = entry && entry.querySelector('label');
+      if (!buttons.length || !title) continue;
+      const raw = textWithoutControls(title);
+      const label = cleanLabel(raw);
+      if (!label) continue;
+      // The asterisk is drawn by CSS here, so "required" shows only in the class name.
+      const required = /required/i.test(title.className) || endsRequired(raw);
+      addField(
+        'label:' + label, 'radio', label, required,
+        buttons.map((b) => collapse(b.textContent)), false, buttons
+      );
+      continue;
+    }
+    if (el.closest(YESNO)) continue; // the hidden checkbox behind the two buttons
 
     // A group of buttons and no inputs is one "unknown" field the user answers by hand.
     if (role === 'group' || role === 'radiogroup') {
@@ -320,7 +350,7 @@ _SNAPSHOT_JS = r"""
       }
       const label = cleanLabel(raw);
       const required = shown.some((m) => isRequired(m, '')) || endsRequired(raw);
-      const base = el.name ? 'name:' + el.name : keyFor(el, label);
+      const base = el.name ? nameKey(el.name, label) : keyFor(el, label);
       addField(base, type, label, required, options, multiple, shown);
       continue;
     }
@@ -417,17 +447,40 @@ _SNAPSHOT_JS = r"""
 # typing box and without the pop-up list of options (which would also contain every option).
 _COMBO_DISPLAY_JS = r"""
 (el) => {
-  const box = el.parentElement;
-  if (!box) return '';
-  const clone = box.cloneNode(true);
-  clone.querySelectorAll('input,textarea,[role=listbox],[role=option],script,style')
-    .forEach((n) => n.remove());
-  return clone.textContent.replace(/\s+/g, ' ').trim();
+  // The chosen value is not always beside the input: in React-select it sits in a sibling of
+  // the input's own wrapper. Climb a few levels and stop at the first one that shows text, but
+  // never into an ancestor that holds a <label> (that is the whole question, not the widget).
+  let box = el.parentElement;
+  for (let depth = 0; box && depth < 4; depth++, box = box.parentElement) {
+    if (box.querySelector('label')) break;
+    const clone = box.cloneNode(true);
+    clone.querySelectorAll('input,textarea,[role=listbox],[role=option],script,style,svg,button')
+      .forEach((n) => n.remove());
+    const text = clone.textContent.replace(/\s+/g, ' ').trim();
+    if (text) return text;
+  }
+  return '';
 }
 """
 
 # Listens for the person pressing Submit. Runs as an init script (every page load) and is also
 # evaluated on the current page. The window flag keeps it from registering twice.
+# A choice drawn as a <button> with no type would submit its form when clicked. Block submission for
+# the length of this one click: sending is only ever done through the gate or by the person.
+_PRESS_CHOICE_JS = r"""
+(button) => {
+  if (button.getAttribute('aria-pressed') === 'true') return;
+  const form = button.closest('form');
+  const block = (event) => { event.preventDefault(); event.stopImmediatePropagation(); };
+  if (form) window.addEventListener('submit', block, true);
+  try {
+    button.click();
+  } finally {
+    if (form) window.removeEventListener('submit', block, true);
+  }
+}
+"""
+
 _SUBMIT_LISTENER_JS = r"""
 (() => {
   if (window.__jobhuntListening) return;
@@ -452,9 +505,14 @@ _SUBMITTED_TEXT = re.compile(
     re.I,
 )
 _REJECTED_TEXT = re.compile(r"required|please (fix|correct|complete)|invalid", re.I)
+# A flat refusal, often in a banner that is not marked up as a field error.
+_REFUSED_TEXT = re.compile(r"we couldn.t submit your application|flagged as (possible )?spam", re.I)
 
 _FILL_YOURSELF = "fill this one yourself"
 _STEP_MS = 100  # polling step for waits, in milliseconds
+_VERIFY_WAIT_MS = 60_000  # longest wait for the site to answer after a send
+_CODE_WAIT_MS = 600_000  # longer when it asks the person for an emailed code
+_SETTLE_MS = 3_000  # an error must stay this long to count as a refusal
 
 
 # ---- small helpers ---------------------------------------------------------------------------
@@ -465,9 +523,17 @@ def _norm(text: str) -> str:
     return " ".join(text.split())
 
 
+_TYPOGRAPHIC = str.maketrans(
+    {"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2013": "-", "\u2014": "-"}
+)
+
+
 def _fold(text: str) -> str:
-    """Case- and space-insensitive form, for comparing labels."""
-    return _norm(text).lower()
+    """Case-, space- and typography-insensitive form, for comparing labels.
+
+    Curly quotes and long dashes become plain ones, so "Bachelor's" matches "Bachelor\u2019s".
+    """
+    return _norm(text).translate(_TYPOGRAPHIC).lower()
 
 
 def _index_of(options: Sequence[str], value: str) -> int | None:
@@ -480,13 +546,41 @@ def _index_of(options: Sequence[str], value: str) -> int | None:
 
 
 def _pick_option(texts: Sequence[str], value: str) -> int | None:
-    """An option equal to value, else the only option that starts with it, else None."""
+    """Pick the option equal to value, else the only one starting or containing it."""
     exact = _index_of(texts, value)
     if exact is not None:
         return exact
     wanted = _fold(value)
     starts = [i for i, t in enumerate(texts) if wanted and _fold(t).startswith(wanted)]
-    return starts[0] if len(starts) == 1 else None
+    if len(starts) == 1:
+        return starts[0]
+    inside = [i for i, t in enumerate(texts) if wanted and wanted in _fold(t)]
+    return inside[0] if len(inside) == 1 and not starts else None
+
+
+def _look(box: Locator, page: Page, value: str) -> tuple[Locator, int | None]:
+    """The visible options of a dropdown, and which one (if any) is the value."""
+    controls = box.get_attribute("aria-controls")
+    listbox = page.locator(f'[id="{_quote(controls)}"]') if controls else None
+    scope = listbox if listbox is not None and listbox.count() else page
+    found = scope.locator("[role=option]:visible")
+    return found, _pick_option(found.all_inner_texts(), value)
+
+
+def _shorter_queries(value: str) -> list[str]:
+    """The value, then the value with its last comma part dropped, and so on.
+
+    A place search often knows "Springfield, Illinois" but not "Springfield, IL, USA": the extra
+    detail we saved matches nothing. Each shorter form is tried only after the longer one fails.
+    """
+    queries = [value]
+    parts = [p.strip() for p in value.split(",")]
+    while len(parts) > 1:
+        parts.pop()
+        shorter = ", ".join(parts)
+        if len(shorter) >= 3 and shorter not in queries:
+            queries.append(shorter)
+    return queries
 
 
 def _quote(text: str) -> str:
@@ -751,7 +845,8 @@ class Browser:
     def _read_group(self, loc: Locator) -> set[int]:
         """Indexes (into options) of the checked controls of a radio/checkbox group."""
         states: list[list[Any]] = loc.evaluate_all(
-            "els => els.map(e => [Number(e.dataset.jobhuntOpt), e.checked])"
+            "els => els.map(e => [Number(e.dataset.jobhuntOpt), "
+            "e.tagName === 'BUTTON' ? e.getAttribute('aria-pressed') === 'true' : e.checked])"
         )
         return {int(index) for index, checked in states if checked}
 
@@ -759,7 +854,11 @@ class Browser:
         index = _index_of(field.options, value)
         if index is None:
             return _failed(field, value, f"no option {value!r} in {list(field.options)}")
-        self._option(field, index).check()
+        option = self._option(field, index)
+        if option.evaluate("e => e.tagName") == "BUTTON":
+            option.evaluate(_PRESS_CHOICE_JS)
+        else:
+            option.check()
         checked = self._read_group(self._require_page().locator(_key_selector(field.key)))
         actual = " | ".join(field.options[i] for i in sorted(checked) if i < len(field.options))
         return _done(field, value, actual, checked == {index}, "page checked another option")
@@ -793,29 +892,79 @@ class Browser:
             return _failed(field, value, "a line break would press Enter, which we never do")
         box = loc.first
         box.click()
-        page.keyboard.type(value)
 
-        controls = box.get_attribute("aria-controls")
-        listbox = page.locator(f'[id="{_quote(controls)}"]') if controls else None
-        options = page.locator("[role=option]:visible")
-        index: int | None = None
-        for _ in range(5000 // _STEP_MS):  # wait up to 5 s for the option to appear
-            scope = listbox if listbox is not None and listbox.count() else page
-            options = scope.locator("[role=option]:visible")
-            index = _pick_option(options.all_inner_texts(), value)
+        # 1. A fixed list is already open after the click: pick from what it offers. Typing first
+        #    would let the widget filter the list with its own, stricter text match.
+        options, index = _look(box, page, value)
+        for _ in range(600 // _STEP_MS):
             if index is not None:
                 break
             page.wait_for_timeout(_STEP_MS)
+            options, index = _look(box, page, value)
+        # 2. A search box (a city, say) offers nothing until typed into. Try the value, then
+        #    shorter forms of it, since the search may not know everything we saved.
+        used = value
+        if index is None:
+            for attempt, query in enumerate(_shorter_queries(value)):
+                if attempt and box.evaluate("el => el.tagName") == "INPUT":
+                    box.fill("")  # clear the previous attempt before typing the next
+                page.keyboard.type(query)
+                for _ in range((5000 if attempt == 0 else 3000) // _STEP_MS):
+                    options, index = _look(box, page, query)
+                    if index is not None:
+                        break
+                    page.wait_for_timeout(_STEP_MS)
+                if index is not None:
+                    used = query
+                    break
         if index is None:
             if box.evaluate("el => el.tagName") == "INPUT":
                 box.fill("")  # take back the half-typed text
+            page.keyboard.press("Escape")  # an open menu would cover the next field
             return _failed(field, value, "no option on the page matches this value")
 
+        chosen = options.all_inner_texts()[index]
         options.nth(index).click()
         shown: str = box.evaluate(_COMBO_DISPLAY_JS)
-        return _done(
-            field, value, shown, _fold(value) in _fold(shown), "the widget does not show the value"
+        # The page may show a shorter rendering of the chosen option (a phone-country box shows
+        # "+1" for "United States"). We clicked an option that matched the value by its text, so
+        # accept a widget that now holds something and has closed its list.
+        closed = box.get_attribute("aria-expanded") != "true"
+        matched = _fold(used) in _fold(shown) or (
+            bool(shown) and closed and _fold(used) in _fold(chosen)
         )
+        if not matched:
+            # Some widgets put the choice into the typing box itself, a moment after the click.
+            # Accept that only when it is exactly the option that was clicked.
+            for _ in range(2000 // _STEP_MS):
+                typed: str = box.evaluate("el => el.value || ''")
+                if _fold(typed) == _fold(chosen):
+                    shown, matched = typed, True
+                    break
+                page.wait_for_timeout(_STEP_MS)
+        return _done(field, value, shown, matched, "the widget does not show the value")
+
+    def _uploaded_name(self, loc: Locator, path: Path) -> str:
+        """Read back which file the field holds, up to 8 s.
+
+        Many forms (Greenhouse) swap the file input for a "file attached" display as soon as a
+        file is chosen, so the input we filled is gone. Then the proof is the file's name showing
+        on the page.
+        """
+        page = self._require_page()
+        for _ in range(8000 // _STEP_MS):
+            try:
+                name: str = loc.first.evaluate(
+                    "el => (el.files && el.files.length ? el.files[0].name : '')", timeout=300
+                )
+            except PlaywrightError:
+                name = ""  # the input was replaced: look for the name on the page instead
+            if name:
+                return name
+            if page.get_by_text(path.name, exact=False).count():
+                return path.name
+            page.wait_for_timeout(_STEP_MS)
+        return ""
 
     def upload(self, field: FormField, path: Path) -> FillOutcome:
         """Attach a file to a file field (no dialog: the hidden input is set directly)."""
@@ -830,12 +979,30 @@ class Browser:
                 return _failed(field, expected, "field not found on the page")
             el = loc.first
             el.set_input_files(str(path))
-            actual: str = el.evaluate("el => (el.files && el.files.length ? el.files[0].name : '')")
+            actual = self._uploaded_name(loc, path)
         except PlaywrightError as exc:
             if _is_closed_error(exc):
                 raise BrowserError("the browser window was closed") from exc
             return _failed(field, expected, _short(exc))
         return _done(field, expected, actual, actual == path.name, "page holds another file")
+
+    def render_pdf(self, html: str, dest: Path) -> None:
+        """Print an HTML string to a PDF file. The page is built from text: no network is used."""
+        if self._context is None:
+            raise BrowserError("the browser is not running: use it as a context manager")
+        page = self._context.new_page()
+        try:
+            page.set_content(html, wait_until="load")
+            data = page.pdf(format="Letter", print_background=False, prefer_css_page_size=True)
+        except PlaywrightError as exc:
+            raise BrowserError(f"could not make the PDF: {_short(exc)}") from exc
+        finally:
+            try:
+                page.close()
+            except PlaywrightError as exc:
+                if not _is_closed_error(exc):
+                    raise
+        _write_private(dest, data)
 
     # ---- the person presses Submit -----------------------------------------------------------
 
@@ -875,23 +1042,40 @@ class Browser:
     def verify(self) -> tuple[Verdict, str]:
         """Judge the page after a send: (submitted | rejected | unknown, a text excerpt)."""
         page = self._require_page()
-        try:
-            page.wait_for_load_state("networkidle", timeout=20_000)
-        except PlaywrightTimeoutError:
-            log.info("page still busy after 20 s, judging it as it is")
-        raw = self._read_page()
-        text = page.inner_text("body")
-        excerpt = _norm(text)[:2000]
-
-        if _SUBMITTED_URL.search(page.url) or _SUBMITTED_TEXT.search(text):
-            return "submitted", excerpt
-        form_shown = bool(raw["formShown"]) or raw["submitCount"] > 0
-        complains = raw["invalidCount"] > 0 or any(
-            _REJECTED_TEXT.search(t) for t in raw["errorTexts"]
-        )
-        if form_shown and complains:
-            return "rejected", excerpt
-        return "unknown", excerpt
+        # These forms send in the background without loading a new page, so "the page is idle"
+        # says nothing. Keep the window open until the site answers: closing it while the request
+        # is still on its way can cancel the application.
+        waited = complaining = 0
+        excerpt = ""
+        while True:
+            try:
+                raw = self._read_page()
+                text = page.inner_text("body")
+                excerpt = _norm(text)[:2000]
+                if _SUBMITTED_URL.search(page.url) or _SUBMITTED_TEXT.search(text):
+                    return "submitted", excerpt
+                if _REFUSED_TEXT.search(text):
+                    return "rejected", excerpt
+                form_shown = bool(raw["formShown"]) or raw["submitCount"] > 0
+                complains = raw["invalidCount"] > 0 or any(
+                    _REJECTED_TEXT.search(t) for t in raw["errorTexts"]
+                )
+                asks_code = bool(raw["codePrompt"])  # the person types it in this window
+                complaining = complaining + _STEP_MS if form_shown and complains else 0
+                if complaining >= _SETTLE_MS and not asks_code:
+                    return "rejected", excerpt
+                if waited >= (_CODE_WAIT_MS if asks_code else _VERIFY_WAIT_MS):
+                    return "unknown", excerpt
+            except PlaywrightError as exc:
+                if page.is_closed() or _is_closed_error(exc):
+                    return "unknown", excerpt  # the person closed the window
+                if waited >= _VERIFY_WAIT_MS:  # otherwise the page was mid-move: look again
+                    return "unknown", excerpt
+            try:
+                page.wait_for_timeout(_STEP_MS)
+            except PlaywrightError:
+                return "unknown", excerpt
+            waited += _STEP_MS
 
     def save_evidence(self, dest_without_ext: Path) -> str:
         """Write <dest>.png (full-page screenshot) and <dest>.txt (page text), both 0600."""

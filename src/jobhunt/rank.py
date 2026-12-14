@@ -12,7 +12,9 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from jobhunt.plan import Plan
+from jobhunt.discover import HISTORY_STRONG, employer_key
+from jobhunt.plan import Plan, Value
+from jobhunt.signals import extract_pay, extract_sponsorship
 
 _RANKED_STATES = frozenset(("found", "scored"))
 
@@ -119,3 +121,125 @@ def _parse_time(value: Any) -> datetime | None:
         return datetime.fromisoformat(value)
     except ValueError:
         return None
+
+
+# ---- value: pay and sponsorship (spec section 18.3) ------------------------------------------
+
+_PREFER_YES_FACTOR = 1.25
+_MAX_PAY_BOOST = 0.5
+_HISTORY_FACTOR = 1.15
+_NEEDS_SPONSOR_MODES = frozenset(("exclude_no", "prefer_yes", "only_yes"))
+
+
+@dataclass(frozen=True)
+class Facts:
+    """What is known about one job's pay and sponsorship, and where each came from."""
+
+    pay_low: int | None
+    pay_high: int | None
+    pay_source: str  # "ai", "posting" or "" (unknown)
+    sponsorship: str  # yes, no, mixed, unknown
+    sponsorship_source: str  # "ai", "posting" or "" (nothing found)
+    evidence: str
+
+
+@dataclass(frozen=True)
+class Valued:
+    job_id: int
+    score: float
+    base_score: float
+    matched: dict[str, str]
+    facts: Facts
+    notes: tuple[str, ...]
+    history: dict[str, Any] | None = None  # the employer's filing record, or None (no record)
+
+
+@dataclass(frozen=True)
+class ValueReport:
+    items: list[Valued]
+    dropped: dict[str, int]  # reason -> how many jobs it removed
+
+
+def effective_facts(job: dict[str, Any], stored: dict[str, Any] | None) -> Facts:
+    """Saved (AI-confirmed) facts win, field by field. Otherwise read the posting text."""
+    text = job.get("description") or ""
+    stored = stored or {}
+    if stored.get("pay_low") is not None and stored.get("pay_high") is not None:
+        low, high, pay_source = int(stored["pay_low"]), int(stored["pay_high"]), "ai"
+    else:
+        pay = extract_pay(text)
+        low, high, pay_source = (pay.low, pay.high, "posting") if pay else (None, None, "")
+    if stored.get("sponsorship") is not None:
+        found = extract_sponsorship(text)
+        verdict, evidence = str(stored["sponsorship"]), found.evidence
+        sponsorship_source = "ai"
+    else:
+        found = extract_sponsorship(text)
+        verdict, evidence = found.verdict, found.evidence
+        sponsorship_source = "posting" if found.verdict != "unknown" else ""
+    return Facts(low, high, pay_source, verdict, sponsorship_source, evidence)
+
+
+def apply_value(
+    ranked: list[Ranked],
+    jobs: dict[int, dict[str, Any]],
+    stored_facts: dict[int, dict[str, Any]],
+    value: Value,
+    *,
+    sponsorship_default: str,
+    history: dict[str, Any] | None = None,
+) -> ValueReport:
+    """Drop jobs that break the person's pay or sponsorship rules and boost the better ones.
+
+    Pure: the same inputs give the same answer. Unknown pay or sponsorship never changes a
+    score, so missing information is not punished (it is shown as unknown instead).
+    """
+    mode = value.sponsorship or sponsorship_default
+    dropped: dict[str, int] = {}
+    items: list[Valued] = []
+    for entry in ranked:
+        job = jobs[entry.job_id]
+        facts = effective_facts(job, stored_facts.get(entry.job_id))
+        record = (history or {}).get(employer_key(job.get("company") or ""))
+        strong = record is not None and int(record.get("filings", 0)) >= HISTORY_STRONG
+        reason = _drop_reason(facts, value, mode, strong_history=strong)
+        if reason:
+            dropped[reason] = dropped.get(reason, 0) + 1
+            continue
+        factor, notes = 1.0, []
+        midpoint = None if facts.pay_low is None else (facts.pay_low + (facts.pay_high or 0)) / 2
+        if value.min_pay and value.target_pay and midpoint is not None:
+            span = value.target_pay - value.min_pay
+            boost = _MAX_PAY_BOOST * min(1.0, max(0.0, (midpoint - value.min_pay) / span))
+            if boost > 0:
+                factor *= 1 + boost
+                notes.append(f"pay x{1 + boost:.2f}")
+        if mode == "prefer_yes" and facts.sponsorship == "yes":
+            factor *= _PREFER_YES_FACTOR
+            notes.append(f"sponsors x{_PREFER_YES_FACTOR:.2f}")
+        if strong and mode in _NEEDS_SPONSOR_MODES:
+            factor *= _HISTORY_FACTOR
+            notes.append(f"sponsor history x{_HISTORY_FACTOR:.2f}")
+        items.append(
+            Valued(
+                entry.job_id,
+                round(entry.score * factor, 4),
+                entry.score,
+                entry.matched,
+                facts,
+                tuple(notes),
+                record,
+            )
+        )
+    items.sort(key=lambda v: (-v.score, v.job_id))
+    return ValueReport(items, dropped)
+
+
+def _drop_reason(facts: Facts, value: Value, mode: str, *, strong_history: bool = False) -> str:
+    if value.min_pay and facts.pay_high is not None and facts.pay_high < value.min_pay:
+        return "pay below your minimum"
+    if mode in ("exclude_no", "prefer_yes", "only_yes") and facts.sponsorship == "no":
+        return "says it will not sponsor"
+    if mode == "only_yes" and facts.sponsorship != "yes" and not strong_history:
+        return "does not say it sponsors"
+    return ""

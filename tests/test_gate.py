@@ -181,6 +181,7 @@ def test_g2_same_name_on_another_platform_is_not_trusted(world: World) -> None:
 
 def test_g2_only_four_verified_review_sends() -> None:
     w = make_world(proven=4)
+    w.store.set_setting("proven_required", "5")  # the setting turns the proof rule on
     check = only_failure(w.evaluate(), "trusted_and_proven", "review")
     assert "4 of 5" in check.detail
     w.store.close()
@@ -197,6 +198,7 @@ def test_g2_auto_sends_do_not_count_as_proof() -> None:
     store.save_snapshot(job_id, FORM)
     store.save_mapping(job_id, MAPPING)
     store.set_setting("auto_mode", "on")
+    store.set_setting("proven_required", "5")
     w = World(store, job_id, clock)
     only_failure(w.evaluate(), "trusted_and_proven", "review")
     store.close()
@@ -309,6 +311,7 @@ def test_g7_no_saved_snapshot() -> None:
 
 def test_g7_every_failure_is_reported_at_once() -> None:
     w = make_world(auto="off", proven=0, score=1)
+    w.store.set_setting("proven_required", "5")  # so that the proof rule fails too
     w.live = replace(FORM, captcha="visible", form_hash="other")
     w.outcomes = [FillOutcome("id:name", False, "A", "")]
     w.store.add_pending_question(w.job_id, "id:why", "Why?")
@@ -465,3 +468,61 @@ def test_g4_last_outcome_for_a_key_wins(world: World) -> None:
     assert world.evaluate().passed
     world.outcomes.reverse()
     only_failure(world.evaluate(), "answers_complete", "needs_info")
+
+
+def test_g2_no_proof_is_needed_by_default() -> None:
+    w = make_world(proven=0)
+    assert w.evaluate().passed
+    w.store.close()
+
+
+def test_g2_a_malformed_proof_setting_falls_back_to_the_default() -> None:
+    w = make_world(proven=0)
+    w.store.set_setting("proven_required", "lots")
+    result = w.evaluate()
+    assert result.passed
+    assert "not valid" in next(c for c in result.checks if c.name == "trusted_and_proven").detail
+    w.store.close()
+
+
+def test_g2_a_scam_posting_is_blocked_even_when_everything_else_passes() -> None:
+    w = make_world()
+    w.store._conn.execute(
+        "UPDATE jobs SET description = ? WHERE id = ?",
+        ("You will need to pay a training fee before you start.", w.job_id),
+    )
+    check = only_failure(w.evaluate(), "trusted_and_proven", "blocked")
+    assert "scam" in check.detail
+    w.store.close()
+
+
+def test_g10_approval_replaces_only_the_auto_mode_switch() -> None:
+    w = make_world(auto="off")
+    assert [c.name for c in w.evaluate().failed] == ["auto_mode_on"]  # off: refused
+    result = gate.evaluate(
+        w.store,
+        w.job_id,
+        companies=w.companies,
+        live=w.live,
+        outcomes=w.outcomes,
+        now=w.now,
+        approved=True,
+    )
+    assert result.passed
+    w.store.close()
+
+
+def test_g10_an_approved_application_is_still_refused_for_a_captcha_a_scam_or_a_repeat() -> None:
+    w = make_world(auto="off")
+    w.live = replace(FORM, captcha="invisible")
+    result = gate.evaluate(
+        w.store,
+        w.job_id,
+        companies=w.companies,
+        live=w.live,
+        outcomes=w.outcomes,
+        now=w.now,
+        approved=True,
+    )
+    assert [c.name for c in result.failed] == ["no_human_check"]
+    w.store.close()

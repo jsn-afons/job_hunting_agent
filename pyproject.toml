@@ -5,6 +5,7 @@ description = "A personal job search CLI: trusted boards only, no telemetry, not
 requires-python = ">=3.12"
 dependencies = [
     "httpx>=0.27",
+    "openpyxl>=3.1.5",
     "playwright>=1.48",
     "pypdf>=5",
     "pyyaml>=6",

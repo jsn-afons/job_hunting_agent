@@ -31,7 +31,7 @@ from jobhunt.hosts import APPLY_HOSTS, check_url
 from jobhunt.models import FormField, FormSnapshot, Job
 from jobhunt.urlkey import url_key
 
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
 
 # New databases are created at this version, then every migration step is applied (one code path
 # for new and old files). _SCHEMA_STATEMENTS below is the frozen v1 schema: do not edit it.
@@ -78,6 +78,15 @@ MIGRATIONS: dict[int, tuple[str, ...]] = {
         "ALTER TABLE pending_questions ADD COLUMN answer_key_hint TEXT",
         "ALTER TABLE pending_questions ADD COLUMN scope_hint TEXT NOT NULL DEFAULT 'global'",
         "ALTER TABLE pending_questions ADD COLUMN suggestion TEXT",
+    ),
+    2: (
+        """CREATE TABLE job_facts (
+            job_id INTEGER PRIMARY KEY REFERENCES jobs(id),
+            pay_low INTEGER,
+            pay_high INTEGER,
+            sponsorship TEXT,
+            at TEXT NOT NULL
+        )""",
     ),
 }
 
@@ -536,6 +545,13 @@ class Store:
         ).fetchone()
         return int(row["n"])
 
+    def counts(self) -> dict[str, int]:
+        """How many jobs are stored and how many of them have a score."""
+        row = self._conn.execute(
+            "SELECT (SELECT COUNT(*) FROM jobs) AS jobs, (SELECT COUNT(*) FROM scores) AS scores"
+        ).fetchone()
+        return {"jobs": int(row["jobs"]), "scores": int(row["scores"])}
+
     # ---- states ----------------------------------------------------------------------------
 
     def state(self, job_id: int) -> str:
@@ -634,6 +650,19 @@ class Store:
         ).fetchall()
         return [dict(row) for row in rows]
 
+    def answered_question_keys(self, job_id: int) -> dict[str, str]:
+        """For one job: form field key -> the answer key its answered question was saved under.
+
+        A field asked about once keeps its question row, so a later mapping that picks a different
+        answer key for the same field must reuse the one that already has an answer.
+        """
+        rows = self._conn.execute(
+            "SELECT field_label, answer_key FROM pending_questions "
+            "WHERE job_id = ? AND answered_at IS NOT NULL AND answer_key IS NOT NULL",
+            (job_id,),
+        ).fetchall()
+        return {row["field_label"]: row["answer_key"] for row in rows}
+
     def _answer_question_in_tx(
         self, question_id: int, value: str, key: str | None, scope: str | None, stamp: str
     ) -> None:
@@ -730,6 +759,41 @@ class Store:
             "SELECT score, reason, at FROM scores WHERE job_id = ?", (job_id,)
         ).fetchone()
         return None if row is None else dict(row)
+
+    # ---- job facts: pay and sponsorship the AI confirmed (spec 18.2) ------------------------
+
+    def save_job_facts(self, facts: list[dict[str, Any]]) -> int:
+        """Save {job_id, pay_low, pay_high, sponsorship} rows (a missing field is NULL)."""
+        stamp = self._stamp()
+        with self._tx():
+            for fact in facts:
+                self._state_or_raise(fact["job_id"])  # raises UnknownJob
+                self._conn.execute(
+                    "INSERT INTO job_facts (job_id, pay_low, pay_high, sponsorship, at) "
+                    "VALUES (?, ?, ?, ?, ?) ON CONFLICT (job_id) DO UPDATE SET "
+                    "pay_low = excluded.pay_low, pay_high = excluded.pay_high, "
+                    "sponsorship = excluded.sponsorship, at = excluded.at",
+                    (
+                        fact["job_id"],
+                        fact.get("pay_low"),
+                        fact.get("pay_high"),
+                        fact.get("sponsorship"),
+                        stamp,
+                    ),
+                )
+        return len(facts)
+
+    def get_job_facts(self, job_id: int) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT pay_low, pay_high, sponsorship, at FROM job_facts WHERE job_id = ?", (job_id,)
+        ).fetchone()
+        return None if row is None else dict(row)
+
+    def all_job_facts(self) -> dict[int, dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT job_id, pay_low, pay_high, sponsorship, at FROM job_facts"
+        ).fetchall()
+        return {int(r["job_id"]): dict(r) for r in rows}
 
     # ---- form snapshots and mappings -------------------------------------------------------
 

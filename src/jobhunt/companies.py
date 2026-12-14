@@ -6,7 +6,10 @@ inside a URL path, so it is validated strictly here, once, before anything uses 
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import shutil
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -121,3 +124,48 @@ def _is_https_url(value: str) -> bool:
         return False
     parts = urlsplit(value)
     return parts.scheme == "https" and bool(parts.hostname)
+
+
+def add_company(
+    path: str | Path,
+    name: str,
+    platform: str,
+    board: str,
+    careers_page: str,
+    region: str = "global",
+) -> Company:
+    """Append one employer to the file. The result is checked first; on any problem the file
+    is left exactly as it was. The caller must have the user's yes (spec section 17.3)."""
+    path = Path(path)
+    try:
+        original = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise CompaniesError(f"cannot read {path}: {exc}") from exc
+    lines = [
+        "",
+        f"  - name: {json.dumps(name.strip())}",
+        f"    platform: {json.dumps(platform)}",
+        f"    board: {json.dumps(board)}",
+        f"    careers_page: {json.dumps(careers_page)}",
+    ]
+    if region != "global":
+        lines.append(f"    region: {json.dumps(region)}")
+    draft = path.with_name(f".{path.name}.new")
+    try:
+        draft.write_text(original.rstrip("\n") + "\n" + "\n".join(lines) + "\n", encoding="utf-8")
+        try:
+            companies = load_companies(draft)
+        except CompaniesError as exc:
+            raise CompaniesError(str(exc).replace(draft.name, path.name)) from None
+        added = companies[-1]
+        wanted = (name.strip(), platform, board, careers_page)
+        if (added.name, added.platform, added.board, added.careers_page) != wanted:
+            raise CompaniesError(
+                f"{path.name} did not accept the new entry at the end of the list: "
+                "add it by hand instead"
+            )
+        shutil.copymode(path, draft)
+        os.replace(draft, path)
+    finally:
+        draft.unlink(missing_ok=True)
+    return added

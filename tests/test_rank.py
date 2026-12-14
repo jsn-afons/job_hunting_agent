@@ -207,3 +207,85 @@ def test_extra_missing_description_and_does_not_mutate_input() -> None:
 
 def test_extra_empty_input() -> None:
     assert rank([], plan([node("py", ["python"])]), now=NOW) == []
+
+
+# ---------- spec section 18.3: value rules ----------
+
+
+def _value_run(jobs_list, value, stored=None, default="ignore"):
+    from jobhunt.rank import apply_value
+
+    p = plan([node("n", ["engineer"])], value=value)
+    ranked = rank(jobs_list, p, now=NOW, top=50)
+    return apply_value(
+        ranked, {j["id"]: j for j in jobs_list}, stored or {}, p.value, sponsorship_default=default
+    )
+
+
+def test_v3_pay_below_minimum_is_dropped_and_counted() -> None:
+    jobs_list = [
+        job(1, "engineer", "Salary $60,000 - $70,000 per year"),
+        job(2, "engineer", "Salary $150,000 - $170,000 per year"),
+        job(3, "engineer", "no pay listed"),
+    ]
+    report = _value_run(jobs_list, {"min_pay": 100_000})
+    assert {i.job_id for i in report.items} == {2, 3}
+    assert report.dropped == {"pay below your minimum": 1}
+
+
+def test_v3_higher_pay_ranks_higher_and_unknown_is_not_punished() -> None:
+    jobs_list = [
+        job(1, "engineer", "Salary $100,000 - $110,000 per year"),
+        job(2, "engineer", "Salary $190,000 - $210,000 per year"),
+        job(3, "engineer", "nothing"),
+    ]
+    report = _value_run(jobs_list, {"min_pay": 100_000, "target_pay": 200_000})
+    by_id = {i.job_id: i for i in report.items}
+    assert by_id[2].score > by_id[3].score
+    assert by_id[3].score == by_id[3].base_score
+    assert by_id[2].score <= by_id[2].base_score * 1.5 + 1e-6
+
+
+def test_v3_sponsorship_modes() -> None:
+    jobs_list = [
+        job(1, "engineer", "We are unable to sponsor visas."),
+        job(2, "engineer", "We do sponsor H-1B visas."),
+        job(3, "engineer", "Remote."),
+    ]
+    assert {i.job_id for i in _value_run(jobs_list, {}).items} == {1, 2, 3}
+    assert {i.job_id for i in _value_run(jobs_list, {}, default="exclude_no").items} == {2, 3}
+    assert {i.job_id for i in _value_run(jobs_list, {"sponsorship": "only_yes"}).items} == {2}
+    # an explicit plan value beats the default
+    explicit = _value_run(jobs_list, {"sponsorship": "ignore"}, default="exclude_no")
+    assert {i.job_id for i in explicit.items} == {1, 2, 3}
+    preferred = _value_run(jobs_list, {"sponsorship": "prefer_yes"})
+    assert preferred.items[0].job_id == 2
+
+
+def test_v3_saved_facts_win_over_text() -> None:
+    jobs_list = [job(1, "engineer", "We are unable to sponsor visas. Salary $50,000 - $60,000")]
+    stored = {1: {"pay_low": 150_000, "pay_high": 160_000, "sponsorship": "yes"}}
+    report = _value_run(jobs_list, {"min_pay": 100_000}, stored, default="exclude_no")
+    assert [i.job_id for i in report.items] == [1]
+    facts = report.items[0].facts
+    assert (facts.pay_source, facts.sponsorship_source) == ("ai", "ai")
+
+
+def test_v3_plan_value_validation() -> None:
+    import pytest as _pytest
+
+    from jobhunt.plan import PlanError
+
+    bad = [
+        {"min_pay": 5},
+        {"min_pay": "100k"},
+        {"target_pay": 150_000},
+        {"min_pay": 150_000, "target_pay": 100_000},
+        {"sponsorship": "maybe"},
+        {"bonus": 1},
+    ]
+    for value in bad:
+        with _pytest.raises(PlanError):
+            plan([node("n", ["engineer"])], value=value)
+    ok = plan([node("n", ["engineer"])], value={"min_pay": 100_000, "sponsorship": "exclude_no"})
+    assert ok.value.min_pay == 100_000 and ok.value.sponsorship == "exclude_no"

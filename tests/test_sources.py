@@ -482,3 +482,18 @@ def test_extra_html_to_text_strips_trailing_spaces_and_collapses_blanks() -> Non
     assert html_to_text("<p>a   </p><p></p><p></p><p></p><p>b</p>") == "a\n\nb"
     assert html_to_text("") == ""
     assert html_to_text("plain text") == "plain text"
+
+
+def test_v5_ashby_compensation_is_added_at_the_end() -> None:
+    first = ashby.parse(RAMP, load_fixture("ashby_ramp.json"))[0]
+    assert first.description.startswith("ABOUT RAMP")
+    assert first.description.endswith("Compensation: $211.4K - $290.6K")
+
+
+def test_v5_ashby_compensation_hidden_when_not_displayed() -> None:
+    data = load_fixture("ashby_ramp.json")
+    data["jobs"][0]["shouldDisplayCompensationOnJobPostings"] = False
+    assert "Compensation:" not in ashby.parse(RAMP, data)[0].description
+    del data["jobs"][0]["compensation"]
+    data["jobs"][0]["shouldDisplayCompensationOnJobPostings"] = True
+    assert "Compensation:" not in ashby.parse(RAMP, data)[0].description

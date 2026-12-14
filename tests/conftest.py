@@ -83,3 +83,13 @@ def load_fixture(name: str) -> Any:
 @pytest.fixture
 def fixture_json():
     return load_fixture
+
+
+@pytest.fixture(autouse=True)
+def _short_verify_waits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A practice page that never answers should not cost a test a full minute."""
+    from jobhunt import browser
+
+    monkeypatch.setattr(browser, "_VERIFY_WAIT_MS", 5_000)
+    monkeypatch.setattr(browser, "_CODE_WAIT_MS", 5_000)
+    monkeypatch.setattr(browser, "_SETTLE_MS", 300)

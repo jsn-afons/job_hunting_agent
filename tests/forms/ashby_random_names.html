@@ -1,0 +1,29 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Practice: Ashby-like, random group names</title></head><body>
+<h1>Security Analyst</h1>
+<div id="app">
+ <div><label for="_systemfield_name">Full Name<span>*</span></label><input id="_systemfield_name" name="_systemfield_name" type="text" required></div>
+ <div id="groups"></div>
+</div>
+<script>
+// A new random UUID prefix on every load, like Ashby's section ids. The second UUID is stable.
+const uuid = () => crypto.randomUUID();
+const groups = [
+  ["0a2a2426-a42d-4c4f-a68f-5083d6b8a72a", "Which describes your U.S. person status?", ["I am a U.S. person", "None of the above"]],
+  ["5c859149-0940-42e7-8962-ec82679d8074", "Have you worked at PwC?", ["Yes", "No"]],
+];
+const root = document.getElementById("groups");
+for (const [stable, question, options] of groups) {
+  const name = uuid() + "_" + stable;
+  const fs = document.createElement("fieldset");
+  const lg = document.createElement("legend"); lg.textContent = question; fs.appendChild(lg);
+  for (const text of options) {
+    const label = document.createElement("label");
+    const input = document.createElement("input");
+    input.type = "radio"; input.name = name; input.value = text;
+    label.appendChild(input); label.appendChild(document.createTextNode(" " + text));
+    fs.appendChild(label);
+  }
+  root.appendChild(fs);
+}
+</script>
+</body></html>

@@ -19,10 +19,13 @@ _MAX_PHRASES = 30
 _MAX_PHRASE_CHARS = 80
 _MAX_WEIGHT = 10
 _MAX_AGE_DAYS = 365
-_TOP_KEYS = frozenset(("version", "nodes", "demote", "filters"))
+_TOP_KEYS = frozenset(("version", "nodes", "demote", "filters", "value"))
 _NODE_KEYS = frozenset(("id", "weight", "phrases"))
 _DEMOTE_KEYS = frozenset(("phrase", "factor"))
 _FILTER_KEYS = frozenset(("locations", "exclude_title", "max_age_days"))
+_VALUE_KEYS = frozenset(("min_pay", "target_pay", "sponsorship"))
+SPONSORSHIP_MODES = ("ignore", "exclude_no", "prefer_yes", "only_yes")
+_PAY_BOUNDS = (20_000, 2_000_000)
 
 
 class PlanError(ValueError):
@@ -50,11 +53,21 @@ class Filters:
 
 
 @dataclass(frozen=True)
+class Value:
+    """What makes a job worth more to this person (spec section 18.3)."""
+
+    min_pay: int | None = None
+    target_pay: int | None = None
+    sponsorship: str | None = None  # None: not stated, so the default rule decides
+
+
+@dataclass(frozen=True)
 class Plan:
     version: int
     nodes: tuple[Node, ...]
     demote: tuple[Demote, ...] = ()
     filters: Filters = Filters()
+    value: Value = Value()
 
 
 def load_plan(path: str | Path) -> Plan:
@@ -87,7 +100,8 @@ def parse_plan(data: Any) -> Plan:
     nodes = _parse_nodes(data["nodes"])
     demote = _parse_demote(data.get("demote", []))
     filters = _parse_filters(data.get("filters", {}))
-    return Plan(version=1, nodes=nodes, demote=demote, filters=filters)
+    value = _parse_value(data.get("value", {}))
+    return Plan(version=1, nodes=nodes, demote=demote, filters=filters, value=value)
 
 
 def _parse_nodes(raw: Any) -> tuple[Node, ...]:
@@ -155,6 +169,33 @@ def _parse_filters(raw: Any) -> Filters:
             f"filters.max_age_days: must be a whole number 1-{_MAX_AGE_DAYS}, got {max_age!r}"
         )
     return Filters(locations=locations, exclude_title=exclude, max_age_days=max_age)
+
+
+def _parse_value(raw: Any) -> Value:
+    if not isinstance(raw, dict):
+        raise PlanError(f"value: must be an object, got {_kind(raw)}")
+    _check_keys("value", raw, _VALUE_KEYS)
+    low, high = _PAY_BOUNDS
+    pays: dict[str, int | None] = {}
+    for key in ("min_pay", "target_pay"):
+        pay = raw.get(key)
+        if key in raw and (not _is_int(pay) or not low <= pay <= high):
+            raise PlanError(
+                f"value.{key}: must be a whole number of yearly US dollars from {low} to {high}, "
+                f"got {pay!r}"
+            )
+        pays[key] = raw.get(key)
+    if pays["target_pay"] is not None:
+        if pays["min_pay"] is None:
+            raise PlanError("value.target_pay: needs value.min_pay too")
+        if pays["target_pay"] <= pays["min_pay"]:  # type: ignore[operator]
+            raise PlanError("value.target_pay: must be higher than value.min_pay")
+    mode = raw.get("sponsorship")
+    if "sponsorship" in raw and mode not in SPONSORSHIP_MODES:
+        raise PlanError(
+            f"value.sponsorship: must be one of {', '.join(SPONSORSHIP_MODES)}, got {mode!r}"
+        )
+    return Value(min_pay=pays["min_pay"], target_pay=pays["target_pay"], sponsorship=mode)
 
 
 def _clean_phrases(where: str, raw: Any, *, minimum: int) -> tuple[str, ...]:

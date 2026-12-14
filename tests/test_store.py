@@ -537,10 +537,10 @@ def test_s14_file_database_permissions_reopen_and_schema_version(tmp_path: Path)
         assert s.get_answer("notice_period") == "2 weeks"
 
     raw = sqlite3.connect(str(db_path))
-    raw.execute("UPDATE meta SET value = '3' WHERE key = 'schema_version'")
+    raw.execute("UPDATE meta SET value = '4' WHERE key = 'schema_version'")
     raw.commit()
     raw.close()
-    with pytest.raises(SchemaVersionError, match="'3'"):
+    with pytest.raises(SchemaVersionError, match="'4'"):
         Store(db_path)
 
 
@@ -680,7 +680,7 @@ def make_v1_file(path: Path) -> None:
     raw.close()
 
 
-def test_s16_v1_file_migrates_to_v2_and_keeps_its_data(tmp_path: Path) -> None:
+def test_s16_v1_file_migrates_to_the_current_schema_and_keeps_its_data(tmp_path: Path) -> None:
     db_path = tmp_path / "v1.db"
     make_v1_file(db_path)
     with Store(db_path) as s:
@@ -701,8 +701,8 @@ def test_s16_v1_file_migrates_to_v2_and_keeps_its_data(tmp_path: Path) -> None:
     version = raw.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0]
     tables = {r[0] for r in raw.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     raw.close()
-    assert version == "2"
-    assert tables >= V2_TABLES
+    assert version == "3"  # migrated all the way: 1 -> 2 -> 3
+    assert tables >= V2_TABLES | {"job_facts"}
     with Store(db_path):  # opening the migrated file again is a no-op
         pass
 
@@ -722,14 +722,14 @@ def test_s16_new_database_and_migrated_database_have_the_same_tables(tmp_path: P
     assert shape("old.db") == shape("new.db")
 
 
-def test_s16_version_3_and_missing_version_raise(tmp_path: Path) -> None:
+def test_s16_a_newer_version_and_a_missing_version_raise(tmp_path: Path) -> None:
     db_path = tmp_path / "future.db"
     Store(db_path).close()
     raw = sqlite3.connect(str(db_path))
-    raw.execute("UPDATE meta SET value = '3' WHERE key = 'schema_version'")
+    raw.execute("UPDATE meta SET value = '4' WHERE key = 'schema_version'")
     raw.commit()
     raw.close()
-    with pytest.raises(SchemaVersionError, match="'3'"):
+    with pytest.raises(SchemaVersionError, match="'4'"):
         Store(db_path)
     raw = sqlite3.connect(str(db_path))
     raw.execute("UPDATE meta SET value = 'banana' WHERE key = 'schema_version'")
@@ -1201,3 +1201,62 @@ def test_s21_sensitive_suggestion_is_refused_on_accept(store: Store) -> None:
     assert store.list_answers() == []
     assert store.state(job_id) == "needs_info"
     assert store.history(job_id) == history_before
+
+
+# ---------------------------------------------------------------- V3: job facts (spec 18.2)
+
+
+def test_v3_a_v2_file_gains_the_facts_table_and_keeps_its_data(tmp_path: Path) -> None:
+    db_path = tmp_path / "v2.db"
+    make_v1_file(db_path)
+    raw = sqlite3.connect(str(db_path))
+    for statement in MIGRATIONS[1]:  # exactly what a real version-2 file has
+        raw.execute(statement)
+    raw.execute("UPDATE meta SET value = '2' WHERE key = 'schema_version'")
+    raw.commit()
+    raw.close()
+    with Store(db_path) as s:
+        assert s.get_job(1)["title"] == "Old job"
+        assert s.get_job_facts(1) is None
+        s.save_job_facts([{"job_id": 1, "pay_low": 100_000, "pay_high": 150_000}])
+        assert s.get_job_facts(1)["pay_high"] == 150_000
+
+
+def test_v3_facts_are_saved_replaced_and_read_back(tmp_path: Path) -> None:
+    with Store(tmp_path / "x.db") as s:
+        s.upsert_jobs([make_job(1), make_job(2)])
+        first, second = (j["id"] for j in s.list_jobs(limit=10))
+        assert s.all_job_facts() == {}
+        s.save_job_facts(
+            [
+                {"job_id": first, "pay_low": 90_000, "pay_high": 120_000, "sponsorship": "yes"},
+                {"job_id": second, "sponsorship": "no"},
+            ]
+        )
+        facts = s.all_job_facts()
+        assert (facts[first]["pay_low"], facts[first]["sponsorship"]) == (90_000, "yes")
+        assert facts[second]["pay_low"] is None and facts[second]["sponsorship"] == "no"
+        s.save_job_facts([{"job_id": first, "sponsorship": "mixed"}])  # replaces the whole row
+        assert s.get_job_facts(first)["pay_low"] is None
+        assert s.get_job_facts(first)["sponsorship"] == "mixed"
+
+
+def test_v3_facts_for_an_unknown_job_roll_everything_back(tmp_path: Path) -> None:
+    with Store(tmp_path / "x.db") as s:
+        s.upsert_jobs([make_job(1)])
+        real = s.list_jobs()[0]["id"]
+        with pytest.raises(UnknownJob):
+            s.save_job_facts([{"job_id": real, "sponsorship": "yes"}, {"job_id": 999}])
+        assert s.all_job_facts() == {}  # nothing half-saved
+
+
+def test_s22_answered_question_keys_maps_form_field_to_the_key_it_was_answered_under(
+    store: Store,
+) -> None:
+    job_id = needs_info_job(store)
+    other = add_job(store, 2)
+    answered = store.add_pending_question(job_id, "id:q1", "Q1?", answer_key_hint="had_a_job")
+    store.add_pending_question(job_id, "id:q2", "Q2?", answer_key_hint="still_open")  # unanswered
+    store.answer_question(answered, "No")
+    assert store.answered_question_keys(job_id) == {"id:q1": "had_a_job"}
+    assert store.answered_question_keys(other) == {}  # another job's questions are not mixed in

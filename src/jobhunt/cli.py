@@ -23,10 +23,13 @@ from importlib import resources
 from pathlib import Path
 from typing import Any, NoReturn, get_args
 
-from jobhunt import apply, gate, liveness
+from jobhunt import agents, apply, automap, discover, gate, liveness, onboard
+from jobhunt import auth as auth_mod
+from jobhunt import master as master_mod
 from jobhunt.apply import ApplyError
+from jobhunt.auth import AuthError
 from jobhunt.browser import Browser, BrowserError
-from jobhunt.companies import CompaniesError, load_companies
+from jobhunt.companies import CompaniesError, add_company, load_companies
 from jobhunt.gate import GateClosed
 from jobhunt.hosts import BlockedURL
 from jobhunt.models import PLATFORMS, Company, FormField, State
@@ -39,7 +42,9 @@ from jobhunt.profile import (
     resume_file,
     resume_text,
 )
-from jobhunt.rank import rank
+from jobhunt.rank import apply_value, effective_facts, rank
+from jobhunt.risk import assess as assess_risk
+from jobhunt.signals import PAY_MAX_YEARLY, PAY_MIN_YEARLY, VERDICTS
 from jobhunt.store import (
     TRANSITIONS,
     IllegalTransition,
@@ -57,6 +62,7 @@ REASON_MIN, REASON_MAX = 10, 500
 MAX_SCORE_FILE_BYTES = 1024 * 1024
 MAX_PLAN_FILE_BYTES = 1024 * 1024
 MAX_MAPPING_FILE_BYTES = 1024 * 1024
+MAX_RESUME_JSON_BYTES = 1024 * 1024
 DEFAULT_TIMEOUT_MINUTES = 30.0
 CAP_RANGE = (1, 50)
 MIN_SCORE_RANGE = (1, 5)
@@ -248,6 +254,15 @@ def cmd_companies_check(args: argparse.Namespace, ctx: Context) -> int:
     return 0
 
 
+def cmd_companies_keep_starter(args: argparse.Namespace, ctx: Context) -> int:
+    companies = _load(args, ctx)
+    with ctx.open_store() as store:
+        store.set_setting(onboard.STARTER_KEPT, "yes")
+    names = [c.name for c in companies]
+    ctx.emit({"kept": names}, f"Keeping this company list: {', '.join(names)}.")
+    return 0
+
+
 def cmd_search_sync(args: argparse.Namespace, ctx: Context) -> int:
     companies = _load(args, ctx)
     with ctx.open_store() as store, make_client() as client:
@@ -293,6 +308,12 @@ def cmd_search_list(args: argparse.Namespace, ctx: Context) -> int:
 def cmd_job_show(args: argparse.Namespace, ctx: Context) -> int:
     with ctx.open_store() as store:
         job = store.get_job(args.id)
+        facts = effective_facts(job, store.get_job_facts(args.id))
+    saved_history = discover.load_history(ctx.home)
+    record = ((saved_history or {}).get("employers") or {}).get(
+        discover.employer_key(job["company"])
+    )
+    history = _history_dict(record)
     lines = [
         f"Job {job['id']}: {job['title']}",
         f"  company:  {job['company']} ({job['source']})",
@@ -302,10 +323,34 @@ def cmd_job_show(args: argparse.Namespace, ctx: Context) -> int:
         f"  posted:   {job['posted_at'] or 'unknown'}",
         f"  url:      {job['url']}",
         f"  apply:    {job['apply_url']}",
-        "",
-        job["description"],
+        f"  pay:      {_money(facts.pay_low, facts.pay_high)}"
+        + (f" ({facts.pay_source})" if facts.pay_source else ""),
+        f"  sponsor:  {facts.sponsorship}"
+        + (f" ({facts.sponsorship_source})" if facts.sponsorship_source else ""),
     ]
-    ctx.emit({"job": job}, "\n".join(lines))
+    lines.append(
+        "  history:  "
+        + (_history_text(history) if saved_history is not None else "not loaded")
+        + (f" (employer record in {saved_history['source']})" if history else "")
+    )
+    if facts.evidence:
+        lines.append(f"  evidence: {facts.evidence}")
+    lines += ["", job["description"]]
+    ctx.emit(
+        {
+            "job": job,
+            "history": history,
+            "facts": {
+                "pay_low": facts.pay_low,
+                "pay_high": facts.pay_high,
+                "pay_source": facts.pay_source,
+                "sponsorship": facts.sponsorship,
+                "sponsorship_source": facts.sponsorship_source,
+                "evidence": facts.evidence,
+            },
+        },
+        "\n".join(lines),
+    )
     return 0
 
 
@@ -484,6 +529,248 @@ def cmd_profile_show(args: argparse.Namespace, ctx: Context) -> int:
     return 0
 
 
+def cmd_profile_auth_set(args: argparse.Namespace, ctx: Context) -> int:
+    with ctx.open_store() as store:
+        auth_mod.set_auth(store, args.type, args.ends)
+        status = auth_mod.get_auth(store, utcnow())
+    if status is None:  # set_auth just saved it, so this cannot happen
+        raise AuthError("work authorization was not saved")
+    ctx.emit(
+        {"type": status.type, "ends": str(status.ends or ""), "days_left": status.days_left},
+        "\n".join(auth_mod.notes(status)),
+    )
+    return 0
+
+
+def cmd_profile_auth_show(args: argparse.Namespace, ctx: Context) -> int:
+    with ctx.open_store() as store:
+        status = auth_mod.get_auth(store, utcnow())
+    if status is None:
+        ctx.emit(
+            {"type": None},
+            "No work authorization saved. Set it with: jobhunt profile auth-set TYPE "
+            f"[--ends YYYY-MM-DD]  (TYPE is one of {', '.join(auth_mod.TYPES)})",
+        )
+        return 0
+    ctx.emit(
+        {"type": status.type, "ends": str(status.ends or ""), "days_left": status.days_left},
+        "\n".join(auth_mod.notes(status)),
+    )
+    return 0
+
+
+def _sponsor_table(rows: list[dict[str, Any]]) -> str:
+    return _table(
+        ["EMPLOYER", "FILINGS", "MATCHED", "HIGH WAGE", "LAST", "STATES", "TOP TITLE"],
+        [
+            [
+                r["name"],
+                str(r["filings"]),
+                str(r["matched"]),
+                f"{round(r['high_wage_share'] * 100)}%",
+                r["last_date"],
+                ",".join(r["states"]),
+                (r["top_titles"] or [""])[0],
+            ]
+            for r in rows
+        ],
+    )
+
+
+def cmd_discover_sponsors(args: argparse.Namespace, ctx: Context) -> int:
+    has_titles, rows = discover.read_sponsors(Path(args.file).expanduser())
+    history: dict[str, dict[str, Any]] = {}
+    sponsors = discover.aggregate(
+        rows,
+        has_titles=has_titles,
+        phrases=args.title or [],
+        states=args.state or [],
+        history=history,
+    )
+    discover.save_history(ctx.home, source=Path(args.file).name, history=history)
+    path = discover.save_sponsors(
+        ctx.home,
+        source=Path(args.file).name,
+        phrases=args.title or [],
+        states=args.state or [],
+        has_titles=has_titles,
+        sponsors=sponsors,
+    )
+    shown = [s.to_dict() for s in sponsors[: args.top]]
+    lines = [f"{len(sponsors)} employers match. Top {len(shown)}:", _sponsor_table(shown)]
+    if args.title and not has_titles:
+        lines.append("Note: this file has no job titles, so the title words were not applied.")
+    lines.append(f"Saved the top {min(len(sponsors), discover.TOP_SAVED)} to {path}.")
+    lines.append(f"Saved the filing history of all {len(history)} employers for 'search rank'.")
+    lines.append("Next, run: jobhunt discover boards")
+    ctx.emit(
+        {
+            "matching_employers": len(sponsors),
+            "has_titles": has_titles,
+            "top": shown,
+            "saved": str(path),
+            "history_employers": len(history),
+        },
+        "\n".join(lines),
+    )
+    return 0
+
+
+def cmd_discover_boards(args: argparse.Namespace, ctx: Context) -> int:
+    listed = _load(args, ctx)
+    with make_client() as client:
+        result = discover.find_candidates(
+            ctx.home,
+            client,
+            listed_names={discover.employer_key(c.name) for c in listed},
+            listed_boards={(c.platform, c.board.lower()) for c in listed},
+            limit=args.limit,
+            pause=PAUSE,
+        )
+    ctx.emit(result, _candidate_text(result))
+    return 0
+
+
+def cmd_discover_show(args: argparse.Namespace, ctx: Context) -> int:
+    result = discover.load_candidates(ctx.home)
+    ctx.emit(result, _candidate_text(result))
+    return 0
+
+
+def _candidate_text(result: dict[str, Any]) -> str:
+    found = result["candidates"]
+    lines = [
+        f"Checked {result['checked']} employers; {len(found)} board(s) found"
+        + (f"; {result['failures']} request(s) failed." if result["failures"] else ".")
+    ]
+    if found:
+        lines.append(
+            _table(
+                ["EMPLOYER", "PLATFORM", "BOARD", "FILINGS", "OPEN", "MATCHING", "A JOB TO OPEN"],
+                [
+                    [
+                        c["employer"],
+                        c["platform"],
+                        c["board"],
+                        str(c["sponsor"]["filings"]),
+                        str(c["open_jobs"]),
+                        str(c["matching_jobs"]),
+                        c["sample_url"],
+                    ]
+                    for c in found
+                ],
+            )
+        )
+        lines.append(
+            "A matching name is NOT proof it is the same company. Before adding one, open its "
+            "own website and check it links to this board. Then: jobhunt companies add NAME "
+            "PLATFORM BOARD --careers-page URL"
+        )
+    return "\n".join(lines)
+
+
+def cmd_companies_add(args: argparse.Namespace, ctx: Context) -> int:
+    company = add_company(
+        ctx.companies_path(args),
+        args.name,
+        args.platform,
+        args.board,
+        args.careers_page,
+        args.region,
+    )
+    ctx.emit(
+        {"added": company.name, "platform": company.platform, "board": company.board},
+        f"Added {company.name} ({company.platform}/{company.board}). Next: jobhunt search sync",
+    )
+    return 0
+
+
+def _read_json_file(path: Path, what: str) -> Any:
+    raw = _read_limited(path, MAX_RESUME_JSON_BYTES)
+    try:
+        return json.loads(raw)
+    except ValueError as exc:
+        raise ValueError(f"{path.name} is not valid JSON ({what}): {exc}") from exc
+
+
+def cmd_resume_master_propose(args: argparse.Namespace, ctx: Context) -> int:
+    data = _read_json_file(Path(args.file).expanduser(), "master resume")
+    diff = master_mod.propose_master(ctx.home, data)
+    text = (
+        "Proposed master resume saved (nothing replaced yet). What changes:\n"
+        + "\n".join(diff)
+        + "\n\nShow this to the user. Only if they say yes, run: jobhunt resume master-accept"
+    )
+    ctx.emit({"pending": True, "changes": diff}, text)
+    return 0
+
+
+def cmd_resume_master_accept(args: argparse.Namespace, ctx: Context) -> int:
+    path = master_mod.accept_master(ctx.home, utcnow)
+    ctx.emit({"master": str(path)}, f"The master resume is now {path}.")
+    return 0
+
+
+def cmd_resume_master_show(args: argparse.Namespace, ctx: Context) -> int:
+    data = master_mod.load_master(ctx.home)
+    ctx.emit(data, master_mod.format_master(data))
+    return 0
+
+
+def cmd_resume_tailor(args: argparse.Namespace, ctx: Context) -> int:
+    data = _read_json_file(Path(args.file).expanduser(), "tailored resume")
+    with ctx.open_store() as store:
+        store.get_job(args.id)  # UnknownJob if there is no such job
+    if isinstance(data, dict) and data.get("job_id") != args.id:
+        raise ValueError(
+            f"job_id in the file is {data.get('job_id')!r} but you asked for {args.id}"
+        )
+    job_id, review = master_mod.save_variant(ctx.home, data)
+    text = (
+        f"Saved a PENDING tailored resume for job {job_id}. Review:\n"
+        + "\n".join(review)
+        + f"\n\nShow this to the user. Only if they say yes, run: jobhunt resume approve {job_id}"
+    )
+    ctx.emit({"job_id": job_id, "status": "pending", "review": review}, text)
+    return 0
+
+
+def cmd_resume_review(args: argparse.Namespace, ctx: Context) -> int:
+    status, review = master_mod.review_variant(ctx.home, args.id)
+    ctx.emit(
+        {"job_id": args.id, "status": status, "review": review},
+        f"Tailored resume for job {args.id} ({status}):\n" + "\n".join(review),
+    )
+    return 0
+
+
+def cmd_resume_approve(args: argparse.Namespace, ctx: Context) -> int:
+    def render(html: str, dest: Path) -> None:
+        with make_browser(True, ctx.home) as browser:
+            browser.render_pdf(html, dest)
+
+    pdf = master_mod.approve_variant(ctx.home, args.id, render, utcnow)
+    ctx.emit(
+        {"job_id": args.id, "status": "approved", "pdf": str(pdf)},
+        f"Approved. Job {args.id} will upload {pdf}.",
+    )
+    return 0
+
+
+def cmd_resume_drop(args: argparse.Namespace, ctx: Context) -> int:
+    master_mod.drop_variant(ctx.home, args.id)
+    ctx.emit({"job_id": args.id}, f"Dropped the tailored resume for job {args.id}.")
+    return 0
+
+
+def cmd_resume_list(args: argparse.Namespace, ctx: Context) -> int:
+    rows = master_mod.list_variants(ctx.home)
+    data = [{"job_id": j, "status": st} for j, st in rows]
+    text = _table(["JOB", "STATUS"], [[str(j), st] for j, st in rows]) if rows else "None yet."
+    ctx.emit(data, text)
+    return 0
+
+
 def _write_private(path: Path, data: bytes) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "wb") as handle:
@@ -546,22 +833,92 @@ def cmd_plan_show(args: argparse.Namespace, ctx: Context) -> int:
     return 0
 
 
+def _money(low: int | None, high: int | None) -> str:
+    if low is None or high is None:
+        return "unknown"
+    k = lambda n: f"${round(n / 1000)}k"  # noqa: E731
+    return k(low) if low == high else f"{k(low)}-{k(high)}"
+
+
+def _history_dict(record: dict[str, Any] | None) -> dict[str, Any] | None:
+    if record is None:
+        return None
+    return {
+        "filings": int(record.get("filings", 0)),
+        "high_wage_share": record.get("high_wage_share", 0.0),
+        "last_date": str(record.get("last_date", "")),
+    }
+
+
+def _history_text(record: dict[str, Any] | None) -> str:
+    if record is None:
+        return "none"
+    last = record["last_date"][:7]
+    n = record["filings"]
+    return f"{n} filing{'' if n == 1 else 's'}" + (f", last {last}" if last else "")
+
+
+def _sponsorship_default(store: Any, status: Any) -> tuple[str, str]:
+    """The sponsorship rule to use when the plan does not state one, and why."""
+    saved = (store.get_answer("needs_sponsorship") or "").strip().lower()
+    if saved in ("yes", "y", "true"):
+        return "exclude_no", "your saved answer says you need sponsorship"
+    if status is not None and status.needs_visa:
+        return "exclude_no", "your work authorization is a visa"
+    return "ignore", ""
+
+
 def cmd_search_rank(args: argparse.Namespace, ctx: Context) -> int:
     plan = _saved_plan(ctx)
     with ctx.open_store() as store:
         jobs = store.list_jobs(limit=ALL_JOBS)
-    ranked = rank(jobs, plan, now=utcnow(), top=args.top)
+        stored = store.all_job_facts()
+        status = auth_mod.get_auth(store, utcnow())
+        default_mode, why = _sponsorship_default(store, status)
+    saved_history = discover.load_history(ctx.home)
+    history = (saved_history or {}).get("employers")
+    ranked = rank(jobs, plan, now=utcnow(), top=max(1, len(jobs)))
     by_id = {j["id"]: j for j in jobs}
+    report = apply_value(
+        ranked, by_id, stored, plan.value, sponsorship_default=default_mode, history=history
+    )
+    mode = plan.value.sponsorship or default_mode
+    now = utcnow()
+    risks = {v.job_id: assess_risk(by_id[v.job_id], now=now) for v in report.items}
+    scams = [v for v in report.items if risks[v.job_id].level == "scam"]
+    if scams:
+        report.dropped["looks like a scam"] = len(scams)
+        report.items[:] = [v for v in report.items if risks[v.job_id].level != "scam"]
     items = [
         {
-            "id": r.job_id,
-            "score": round(r.score, 2),
-            "company": by_id[r.job_id]["company"],
-            "title": by_id[r.job_id]["title"],
-            "matched": r.matched,
+            "id": v.job_id,
+            "score": round(v.score, 2),
+            "company": by_id[v.job_id]["company"],
+            "title": by_id[v.job_id]["title"],
+            "matched": v.matched,
+            "pay_low": v.facts.pay_low,
+            "pay_high": v.facts.pay_high,
+            "pay_source": v.facts.pay_source,
+            "sponsorship": v.facts.sponsorship,
+            "sponsorship_source": v.facts.sponsorship_source,
+            "history": _history_dict(v.history),
+            "notes": list(v.notes),
+            "risk": risks[v.job_id].level,
+            "risk_reasons": [sig.detail for sig in risks[v.job_id].signals],
         }
-        for r in ranked
+        for v in report.items[: args.top]
     ]
+    header: list[str] = []
+    if status is not None:
+        header.append(f"Work authorization: {auth_mod.one_line(status)}")
+    if mode != "ignore":
+        reason = plan.value.sponsorship and "your plan says so" or why
+        header.append(f"Sponsorship rule: {mode} ({reason})")
+    if mode != "ignore" and saved_history is None:
+        header.append(
+            "Sponsor history is not loaded. Load it with: jobhunt discover sponsors FILE "
+            "(a Labor Department file you downloaded)."
+        )
     if items:
         rows = [
             [
@@ -569,19 +926,39 @@ def cmd_search_rank(args: argparse.Namespace, ctx: Context) -> int:
                 f"{i['score']:.2f}",
                 i["company"],
                 _truncate(i["title"]),
+                _money(i["pay_low"], i["pay_high"]),
+                i["sponsorship"],
+                _history_text(i["history"]),
                 ", ".join(f"{node}={phrase}" for node, phrase in i["matched"].items()),
             ]
             for i in items
         ]
-        text = _table(["ID", "SCORE", "COMPANY", "TITLE", "MATCHED"], rows)
+        text = _table(
+            ["ID", "SCORE", "COMPANY", "TITLE", "PAY", "SPONSOR", "HISTORY", "MATCHED"], rows
+        )
         text += "\nRead a job with: jobhunt job show ID"
     else:
         text = "No jobs match the plan. Run 'jobhunt search sync', or loosen the plan."
-    ctx.emit({"ranked": items}, text)
+    dropped = [f"{n} dropped: {reason}" for reason, n in sorted(report.dropped.items())]
+    text = "\n".join([*header, *([""] if header else []), text, *dropped])
+    ctx.emit(
+        {
+            "ranked": items,
+            "dropped": report.dropped,
+            "work_authorization": None
+            if status is None
+            else {
+                "type": status.type,
+                "ends": str(status.ends or ""),
+                "days_left": status.days_left,
+            },
+        },
+        text,
+    )
     return 0
 
 
-def _parse_scores(path: Path) -> list[tuple[int, int, str]]:
+def _parse_scores(path: Path) -> tuple[list[tuple[int, int, str]], list[dict[str, Any]]]:
     """Check the score file against the spec format. Raises ValueError naming the bad path."""
     raw = _read_limited(path, MAX_SCORE_FILE_BYTES)
     try:
@@ -596,11 +973,17 @@ def _parse_scores(path: Path) -> list[tuple[int, int, str]]:
     if not isinstance(entries, list) or not 1 <= len(entries) <= MAX_SCORES:
         raise ValueError(f"scores: must be a list of 1 to {MAX_SCORES} entries")
     out: list[tuple[int, int, str]] = []
+    facts: list[dict[str, Any]] = []
     seen: set[int] = set()
+    required = {"job_id", "score", "reason"}
+    optional = {"pay_low", "pay_high", "sponsorship"}
     for i, entry in enumerate(entries):
         where = f"scores[{i}]"
-        if not isinstance(entry, dict) or set(entry) != {"job_id", "score", "reason"}:
-            raise ValueError(f"{where}: must be an object with exactly job_id, score and reason")
+        if not isinstance(entry, dict) or not required <= set(entry) <= required | optional:
+            raise ValueError(
+                f"{where}: must be an object with job_id, score and reason "
+                "(and optionally pay_low, pay_high, sponsorship)"
+            )
         job_id, score, reason = entry["job_id"], entry["score"], entry["reason"]
         if type(job_id) is not int:
             raise ValueError(f"{where}.job_id: must be an integer, got {job_id!r}")
@@ -614,13 +997,39 @@ def _parse_scores(path: Path) -> list[tuple[int, int, str]]:
                 f"{where}.reason: must be text of {REASON_MIN} to {REASON_MAX} characters"
             )
         out.append((job_id, score, reason.strip()))
-    return out
+        fact = _parse_fact(where, job_id, entry)
+        if fact:
+            facts.append(fact)
+    return out, facts
+
+
+def _parse_fact(where: str, job_id: int, entry: dict[str, Any]) -> dict[str, Any] | None:
+    """The optional pay and sponsorship the AI read in the posting, or None if it gave none."""
+    low, high, sponsorship = entry.get("pay_low"), entry.get("pay_high"), entry.get("sponsorship")
+    if (low is None) != (high is None):
+        raise ValueError(f"{where}: give both pay_low and pay_high, or neither")
+    if low is not None:
+        for name, value in (("pay_low", low), ("pay_high", high)):
+            if type(value) is not int or not PAY_MIN_YEARLY <= value <= PAY_MAX_YEARLY:
+                raise ValueError(
+                    f"{where}.{name}: must be a yearly USD integer from "
+                    f"{PAY_MIN_YEARLY} to {PAY_MAX_YEARLY}, got {value!r}"
+                )
+        if low > high:
+            raise ValueError(f"{where}: pay_low is higher than pay_high")
+    if sponsorship is not None and sponsorship not in VERDICTS:
+        raise ValueError(f"{where}.sponsorship: must be one of {', '.join(VERDICTS)}")
+    if low is None and sponsorship is None:
+        return None
+    return {"job_id": job_id, "pay_low": low, "pay_high": high, "sponsorship": sponsorship}
 
 
 def cmd_score_save(args: argparse.Namespace, ctx: Context) -> int:
-    scores = _parse_scores(Path(args.file).expanduser())
+    scores, facts = _parse_scores(Path(args.file).expanduser())
     with ctx.open_store() as store:
         saved = store.save_scores(scores)
+        if facts:
+            store.save_job_facts(facts)
     next_step = "jobhunt search list --state scored"
     ctx.emit(
         {"saved": saved, "next": next_step},
@@ -668,6 +1077,38 @@ def cmd_apply_prepare(args: argparse.Namespace, ctx: Context) -> int:
             "message": result.message,
             "warnings": list(result.warnings),
             "fields": [_field_dict(f) for f in result.fields],
+        },
+        "\n".join(lines),
+    )
+    return 0
+
+
+def cmd_apply_automap(args: argparse.Namespace, ctx: Context) -> int:
+    """Map the common fields from saved answers, with no mapping file to write."""
+    with ctx.open_store() as store:
+        job = store.get_job(args.id)
+        snapshot = store.latest_snapshot(args.id)
+        if snapshot is None:
+            raise apply.ApplyError(f"job {args.id} has no saved form: run 'apply prepare' first")
+        mapping, notes = automap.build_mapping(
+            snapshot,
+            lambda key: store.get_answer(key, company=job["company"], job_id=args.id),
+            store.answered_question_keys(args.id),
+        )
+        result = apply.apply_mapping(store, args.id, mapping)
+        wanted = set(result.question_ids)
+        questions = [q for q in store.pending_questions() if q["id"] in wanted]
+    lines = [result.message, *(f"  - {n}" for n in notes)]
+    if questions:
+        rows = [[str(q["id"]), q["field_label"], q["question"]] for q in questions]
+        lines += ["", _table(["QID", "FIELD", "QUESTION"], rows)]
+    ctx.emit(
+        {
+            "job_id": result.job_id,
+            "state": result.state,
+            "message": result.message,
+            "notes": notes,
+            "questions": questions,
         },
         "\n".join(lines),
     )
@@ -731,10 +1172,11 @@ def _fill_phase(
     return filled, payload
 
 
-def _run_fill(args: argparse.Namespace, ctx: Context, *, auto: bool) -> int:
+def _run_fill(args: argparse.Namespace, ctx: Context, *, auto: bool, approved: bool = False) -> int:
     evidence_dir = ctx.home / "evidence"
     with ctx.open_store() as store:
         job = store.get_job(args.id)  # UnknownJob and wrong state are refused before Chrome opens
+        auto = auto or approved  # an approved send runs the same gate as auto mode
         companies = _load(args, ctx) if auto else []
         if job["state"] != "preparing":
             raise ApplyError(
@@ -758,6 +1200,7 @@ def _run_fill(args: argparse.Namespace, ctx: Context, *, auto: bool) -> int:
                     live=filled.snapshot,
                     outcomes=list(filled.outcomes),
                     now=utcnow(),
+                    approved=approved,
                 )
                 payload["checks"] = [
                     {"name": c.name, "ok": c.ok, "detail": c.detail} for c in gate_result.checks
@@ -765,8 +1208,9 @@ def _run_fill(args: argparse.Namespace, ctx: Context, *, auto: bool) -> int:
                 rows = [[c.name, "ok" if c.ok else "FAILED", c.detail] for c in gate_result.checks]
                 ctx.say(_table(["CHECK", "RESULT", "DETAIL"], rows))
                 if not gate_result.passed:
+                    who = "This approval" if approved else "Auto mode"
                     ctx.say(
-                        "Auto mode is not allowed for this job; the form is filled, so you can "
+                        f"{who} is not allowed for this job; the form is filled, so you can "
                         "click Submit yourself."
                     )
             if gate_result is not None and gate_result.passed:
@@ -803,6 +1247,16 @@ def cmd_apply_auto(args: argparse.Namespace, ctx: Context) -> int:
     return _run_fill(args, ctx, auto=True)
 
 
+def cmd_apply_approve(args: argparse.Namespace, ctx: Context) -> int:
+    """Approve ONE application: fill it, run the gate, and let the gate release it if it passes."""
+    if not args.yes:
+        raise ValueError(
+            "apply approve needs --yes: it means the person said yes to this one application. "
+            "Nothing was done."
+        )
+    return _run_fill(args, ctx, auto=True, approved=True)
+
+
 def _int_setting(store: Store, key: str, default: int) -> int:
     """The same reading rule as the gate: a missing or malformed value means the default."""
     raw = store.get_setting(key)
@@ -831,11 +1285,12 @@ def cmd_auto_status(args: argparse.Namespace, ctx: Context) -> int:
         cap = _int_setting(store, "daily_cap", gate.DAILY_CAP_DEFAULT)
         sent_today = store.sends_since(gate.start_of_today_utc(utcnow()))
         proven = {p: store.verified_review_sends(p) for p in PLATFORMS}
+        proven_needed, _ = gate.proven_required(store)
     lines = [
         f"auto mode:          {mode}",
         f"minimum score:      {min_score}",
         f"daily cap:          {cap} ({sent_today} sent today, UTC)",
-        f"verified review sends (auto needs {gate.PROVEN_REVIEW_SENDS} per platform):",
+        f"verified review sends (auto needs {proven_needed} per platform):",
         *(f"  {p}: {n}" for p, n in proven.items()),
     ]
     ctx.emit(
@@ -844,7 +1299,7 @@ def cmd_auto_status(args: argparse.Namespace, ctx: Context) -> int:
             "auto_min_score": min_score,
             "daily_cap": cap,
             "sent_today": sent_today,
-            "proven_needed": gate.PROVEN_REVIEW_SENDS,
+            "proven_needed": proven_needed,
             "verified_review_sends": proven,
         },
         "\n".join(lines),
@@ -905,11 +1360,84 @@ def cmd_history(args: argparse.Namespace, ctx: Context) -> int:
     return 0
 
 
+# ---- onboarding and coding agents ------------------------------------------------------------
+
+
+def cmd_onboard(args: argparse.Namespace, ctx: Context) -> int:
+    steps = onboard.check(ctx.home, Path.home())
+    upcoming = onboard.next_step(steps)
+    required = [s for s in steps if s.required]
+    done = sum(s.done for s in required)
+    lines = [f"Setup: {done} of {len(required)} steps done.", ""]
+    for step in steps:
+        note = "" if step.required else " (optional)"
+        lines.append(f"[{'x' if step.done else ' '}] {step.title}{note}: {step.detail}")
+    lines.append("")
+    if upcoming:
+        lines.append(f"Next: {upcoming.title}. Run: {upcoming.command}")
+    else:
+        lines.append("You're set up. Review your matches with: jobhunt search list --state scored")
+    ctx.emit(
+        {
+            "complete": upcoming is None,
+            "home": str(ctx.home),
+            "next": asdict(upcoming) if upcoming else None,
+            "steps": [asdict(s) for s in steps],
+        },
+        "\n".join(lines),
+    )
+    return 0
+
+
+def cmd_skill_install(args: argparse.Namespace, ctx: Context) -> int:
+    agent = agents.AGENTS[args.agent]
+    if args.guard and agent.name != agents.GUARD_AGENT:
+        raise agents.AgentError(
+            f"--guard writes Claude Code permission rules, so it only works with "
+            f"'{agents.GUARD_AGENT}'. Nothing changed."
+        )
+    folder = agents.install_skill(agent, Path.home())
+    lines = [
+        f"Installed the jobhunt skill for {agent.title} in {folder}",
+        f"To use it, {agent.invoke}. If it doesn't show up, restart {agent.title}.",
+    ]
+    data: dict[str, Any] = {
+        "agent": agent.name,
+        "folder": str(folder),
+        "invoke": agent.invoke,
+        "guard": None,
+    }
+    if args.guard:
+        settings, added = agents.add_guard(ctx.home, Path.home())
+        data["guard"] = {"settings": str(settings), "added": added}
+        if added:
+            lines.append(f"Added {len(added)} deny rules to {settings}:")
+            lines += [f"  {rule}" for rule in added]
+        else:
+            lines.append(f"The deny rules were already in {settings}.")
+    ctx.emit(data, "\n".join(lines))
+    return 0
+
+
+def cmd_skill_show(args: argparse.Namespace, ctx: Context) -> int:
+    """Print the playbook, for agents that have no skills folder."""
+    pages = {name.removesuffix(".md"): text for name, text in agents.skill_files().items()}
+    if args.page not in pages:
+        raise ValueError(f"no page {args.page!r}. Pages: {', '.join(pages)}")
+    text = pages[args.page]
+    ctx.emit({"page": args.page, "pages": list(pages), "text": text}, text)
+    return 0
+
+
 Command = Callable[[argparse.Namespace, Context], int]
 
 DISPATCH: dict[tuple[str, str | None], Command] = {
     ("init", None): cmd_init,
     ("companies", "check"): cmd_companies_check,
+    ("companies", "keep-starter"): cmd_companies_keep_starter,
+    ("onboard", None): cmd_onboard,
+    ("skill", "install"): cmd_skill_install,
+    ("skill", "show"): cmd_skill_show,
     ("search", "sync"): cmd_search_sync,
     ("search", "list"): cmd_search_list,
     ("job", "show"): cmd_job_show,
@@ -925,12 +1453,28 @@ DISPATCH: dict[tuple[str, str | None], Command] = {
     ("answers", "accept"): cmd_answers_accept,
     ("profile", "import"): cmd_profile_import,
     ("profile", "show"): cmd_profile_show,
+    ("profile", "auth-set"): cmd_profile_auth_set,
+    ("profile", "auth-show"): cmd_profile_auth_show,
+    ("companies", "add"): cmd_companies_add,
+    ("discover", "sponsors"): cmd_discover_sponsors,
+    ("discover", "boards"): cmd_discover_boards,
+    ("discover", "show"): cmd_discover_show,
+    ("resume", "master-propose"): cmd_resume_master_propose,
+    ("resume", "master-accept"): cmd_resume_master_accept,
+    ("resume", "master-show"): cmd_resume_master_show,
+    ("resume", "tailor"): cmd_resume_tailor,
+    ("resume", "review"): cmd_resume_review,
+    ("resume", "approve"): cmd_resume_approve,
+    ("resume", "drop"): cmd_resume_drop,
+    ("resume", "list"): cmd_resume_list,
     ("plan", "set"): cmd_plan_set,
     ("plan", "show"): cmd_plan_show,
     ("search", "rank"): cmd_search_rank,
     ("score", "save"): cmd_score_save,
     ("apply", "prepare"): cmd_apply_prepare,
     ("apply", "map"): cmd_apply_map,
+    ("apply", "automap"): cmd_apply_automap,
+    ("apply", "approve"): cmd_apply_approve,
     ("apply", "fill"): cmd_apply_fill,
     ("apply", "auto"): cmd_apply_auto,
     ("auto", "status"): cmd_auto_status,
@@ -957,6 +1501,27 @@ def build_parser() -> argparse.ArgumentParser:
     c_sub = companies.add_subparsers(dest="sub", required=True, metavar="SUBCOMMAND")
     check = c_sub.add_parser("check", help="validate companies.yaml")
     check.add_argument("--companies", help="path to a companies file")
+    c_sub.add_parser("keep-starter", help="you want the example companies as your list")
+    add_p = c_sub.add_parser("add", help="add one employer you have checked (needs your yes)")
+    add_p.add_argument("name")
+    add_p.add_argument("platform", choices=list(PLATFORMS))
+    add_p.add_argument("board")
+    add_p.add_argument("--careers-page", required=True, help="the employer's own careers page")
+    add_p.add_argument("--region", choices=["global", "eu"], default="global")
+
+    top.add_parser("onboard", help="what is set up, and the next step (changes nothing)")
+
+    skill = top.add_parser("skill", help="connect jobhunt to your coding agent")
+    k_sub = skill.add_subparsers(dest="sub", required=True, metavar="SUBCOMMAND")
+    install_p = k_sub.add_parser("install", help="install or update the skill for one agent")
+    install_p.add_argument("agent", choices=list(agents.AGENTS))
+    install_p.add_argument(
+        "--guard",
+        action="store_true",
+        help="claude only: also add deny rules to ~/.claude/settings.json",
+    )
+    show_p = k_sub.add_parser("show", help="print the playbook (for agents without skills)")
+    show_p.add_argument("page", nargs="?", default="SKILL", help="SKILL, onboarding, sites/lever")
 
     search = top.add_parser("search", help="find jobs")
     s_sub = search.add_subparsers(dest="sub", required=True, metavar="SUBCOMMAND")
@@ -1011,6 +1576,39 @@ def build_parser() -> argparse.ArgumentParser:
     p_sub = profile.add_subparsers(dest="sub", required=True, metavar="SUBCOMMAND")
     p_sub.add_parser("import", help="import a resume (.pdf .docx .txt .md)").add_argument("file")
     p_sub.add_parser("show", help="the resume and which common answers are missing")
+    au = p_sub.add_parser("auth-set", help="save your US work authorization (your own statement)")
+    au.add_argument("type", choices=auth_mod.TYPES)
+    au.add_argument("--ends", help="the date it ends, like 2027-06-30")
+    p_sub.add_parser("auth-show", help="show your work authorization and the days left")
+
+    discover_p = top.add_parser("discover", help="find employers from sponsor data")
+    d_sub = discover_p.add_subparsers(dest="sub", required=True, metavar="SUBCOMMAND")
+    sp_p = d_sub.add_parser("sponsors", help="rank employers from a sponsor file you downloaded")
+    sp_p.add_argument("file")
+    sp_p.add_argument("--title", action="append", help="a job title word to look for (repeatable)")
+    sp_p.add_argument("--state", action="append", help="a worksite state, e.g. NY (repeatable)")
+    sp_p.add_argument("--top", type=int, default=25)
+    bd_p = d_sub.add_parser("boards", help="look for the top employers' job boards")
+    bd_p.add_argument("--limit", type=int, default=30)
+    d_sub.add_parser("show", help="show the boards found last time")
+
+    resume = top.add_parser("resume", help="your master resume and a tailored resume per job")
+    r_sub = resume.add_subparsers(dest="sub", required=True, metavar="SUBCOMMAND")
+    r_sub.add_parser(
+        "master-propose", help="check a parsed master resume, show what changes"
+    ).add_argument("file")
+    r_sub.add_parser("master-accept", help="make the proposed master resume the master")
+    r_sub.add_parser("master-show", help="print the master resume")
+    tailor_p = r_sub.add_parser("tailor", help="save a tailored resume for a job (pending)")
+    tailor_p.add_argument("id", type=int)
+    tailor_p.add_argument("file")
+    for name, help_text in (
+        ("review", "show a tailored resume: every reworded line, before and after"),
+        ("approve", "approve it (after the user says yes) and make its PDF"),
+        ("drop", "delete the tailored resume for a job"),
+    ):
+        r_sub.add_parser(name, help=help_text).add_argument("id", type=int)
+    r_sub.add_parser("list", help="every tailored resume and its status")
 
     plan = top.add_parser("plan", help="the search plan the AI writes")
     pl_sub = plan.add_subparsers(dest="sub", required=True, metavar="SUBCOMMAND")
@@ -1029,6 +1627,17 @@ def build_parser() -> argparse.ArgumentParser:
     map_p = ap_sub.add_parser("map", help="save the field mapping from a JSON file")
     map_p.add_argument("id", type=int)
     map_p.add_argument("file")
+    automap_p = ap_sub.add_parser(
+        "automap", help="map the common fields from saved answers (no mapping file needed)"
+    )
+    automap_p.add_argument("id", type=int)
+    approve_p = ap_sub.add_parser(
+        "approve", help="approve ONE application; the gate releases it only if every check passes"
+    )
+    approve_p.add_argument("id", type=int)
+    approve_p.add_argument("--yes", action="store_true", help="the person said yes to this job")
+    approve_p.add_argument("--timeout", type=_positive_float, default=20.0, metavar="MIN")
+    approve_p.add_argument("--companies", help="path to a companies file")
     fill_p = ap_sub.add_parser("fill", help="fill the form, then YOU click Submit in the window")
     auto_p = ap_sub.add_parser("auto", help="fill, run the gate checks, send only if all pass")
     for p in (fill_p, auto_p):
@@ -1078,6 +1687,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ctx = Context(home=Path(home).expanduser(), json_mode=args.json)
         return DISPATCH[(args.command, getattr(args, "sub", None))](args, ctx)
     except (
+        agents.AgentError,
         ApplyError,
         BlockedURL,
         BrowserError,

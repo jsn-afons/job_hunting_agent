@@ -16,6 +16,8 @@ from typing import Any
 
 import pytest
 from conftest import load_fixture
+from test_discover import DOL_HEADER, ProbeClient, dol_row, write_csv
+from test_master import MASTER, RESUME_TEXT, variant
 
 from jobhunt import cli
 from jobhunt.cli import build_parser, main
@@ -286,7 +288,7 @@ def _collect(parser: argparse.ArgumentParser) -> tuple[set[str], dict[str, Any]]
 def test_k10_commands_exact_and_nothing_named_submit_or_send() -> None:
     words, tree = _collect(build_parser())
     assert set(tree["job"]) == {"show", "pick", "close", "resolve", "check", "retry"}
-    assert set(tree["apply"]) == {"prepare", "map", "fill", "auto"}
+    assert set(tree["apply"]) == {"prepare", "map", "automap", "approve", "fill", "auto"}
     assert set(tree["auto"]) == {"status", "on", "off", "set-cap", "set-min-score"}
     assert not [w for w in words if "submit" in w.lower() or "send" in w.lower()]
 
@@ -580,7 +582,7 @@ def test_k17_score_save(
         ({"job_id": 1, "score": 3, "reason": "x" * 501}, "scores[0].reason"),
         ({"job_id": True, "score": 3, "reason": "long enough reason"}, "scores[0].job_id"),
         ({"job_id": "1", "score": 3, "reason": "long enough reason"}, "scores[0].job_id"),
-        ({"job_id": 1, "score": 3}, "exactly job_id"),
+        ({"job_id": 1, "score": 3}, "must be an object with job_id"),
     ],
 )
 def test_k17_score_save_rejects_bad_entries(
@@ -1412,3 +1414,315 @@ def test_k29_real_chrome_captcha_form_refuses_auto_and_review_times_out(
     assert (data["mode"], data["sent"], data["state"]) == ("review", False, "ready")
     with Store(home / "jobhunt.db") as store:
         assert not store.has_send_record(job_id)
+
+
+# ---------------------------------------------------------------- resume commands (spec 16)
+
+
+class PdfBrowser:
+    """Stands in for the Chrome session that prints the tailored resume."""
+
+    def __init__(self) -> None:
+        self.html: list[str] = []
+
+    def __enter__(self) -> PdfBrowser:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+    def render_pdf(self, html: str, dest: Path) -> None:
+        self.html.append(html)
+        dest.write_bytes(b"%PDF-1.4 fake")
+
+
+def json_path(path: Path, data: Any) -> str:
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return str(path)
+
+
+def test_rs1_the_whole_resume_flow_through_the_cli(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cv = tmp_path / "cv.txt"
+    cv.write_text(RESUME_TEXT, encoding="utf-8")
+    assert main(run(home, "profile", "import", str(cv))) == 0
+    with Store(home / "jobhunt.db") as store:
+        store.upsert_jobs([make_job("Engineer", "rs1")])
+        found = store.list_jobs()[0]["id"]
+
+    # propose, then accept: nothing is the master until the user says so
+    assert main(run(home, "resume", "master-propose", json_path(tmp_path / "m.json", MASTER))) == 0
+    assert main(run(home, "resume", "master-show")) == 1  # no master yet
+    assert main(run(home, "resume", "master-accept")) == 0
+    capsys.readouterr()
+    assert main(run(home, "resume", "master-show")) == 0
+    assert "Ada Example" in capsys.readouterr().out
+
+    # tailor is pending until approved
+    vfile = json_path(tmp_path / "v.json", variant(found))
+    assert main(run(home, "resume", "tailor", str(found), vfile)) == 0
+    assert "PENDING" in capsys.readouterr().out
+    assert main(run(home, "resume", "list", json_mode=True)) == 0
+    assert json.loads(capsys.readouterr().out) == [{"job_id": found, "status": "pending"}]
+
+    browser = PdfBrowser()
+    made = install_browser(monkeypatch, browser)
+    assert main(run(home, "resume", "approve", str(found))) == 0
+    assert made == [True]  # the PDF is made in a headless Chrome
+    assert "Reduced report time by 30%" in browser.html[0]
+    assert "Approved" in capsys.readouterr().out
+
+    assert main(run(home, "resume", "drop", str(found))) == 0
+    assert main(run(home, "resume", "review", str(found))) == 1  # nothing left to review
+
+
+def test_rs2_tailor_needs_a_real_job_and_a_matching_job_id(
+    home: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cv = tmp_path / "cv.txt"
+    cv.write_text(RESUME_TEXT, encoding="utf-8")
+    main(run(home, "profile", "import", str(cv)))
+    main(run(home, "resume", "master-propose", json_path(tmp_path / "m.json", MASTER)))
+    main(run(home, "resume", "master-accept"))
+    vfile = json_path(tmp_path / "v.json", variant(99))
+    assert main(run(home, "resume", "tailor", "99", vfile)) == 1  # no job 99
+    with Store(home / "jobhunt.db") as store:
+        store.upsert_jobs([make_job("Engineer", "rs2")])
+        found = store.list_jobs()[0]["id"]
+    capsys.readouterr()
+    assert main(run(home, "resume", "tailor", str(found), vfile)) == 1  # file says job 99
+    assert "job_id in the file" in capsys.readouterr().err
+
+
+def test_rs3_an_invented_fact_is_refused_with_its_path(
+    home: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cv = tmp_path / "cv.txt"
+    cv.write_text(RESUME_TEXT, encoding="utf-8")
+    main(run(home, "profile", "import", str(cv)))
+    bad = json.loads(json.dumps(MASTER))
+    bad["skills"].append("Rust")
+    capsys.readouterr()
+    assert main(run(home, "resume", "master-propose", json_path(tmp_path / "m.json", bad))) == 1
+    err = capsys.readouterr().err
+    assert "skills[5]" in err and "Rust" in err
+
+
+# ---------------------------------------------------------------- discover + companies add (17)
+
+
+def test_d5_the_whole_discovery_flow_through_the_cli(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sponsors = write_csv(
+        tmp_path / "lca.csv",
+        DOL_HEADER,
+        [
+            dol_row("Newco Inc", "Account Executive", level="IV"),
+            dol_row("Newco Inc", "Software Engineer", level="III"),
+            dol_row("Anthropic Inc", "Software Engineer", level="IV"),  # already on the list
+            dol_row("Ghost Corp", "Software Engineer", level="II"),  # no board anywhere
+        ],
+    )
+    assert main(run(home, "discover", "show")) == 1  # nothing yet
+    assert (
+        main(
+            run(
+                home,
+                "discover",
+                "sponsors",
+                str(sponsors),
+                "--title",
+                "executive",
+                "--title",
+                "engineer",
+            )
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert "Newco Inc" in out and "jobhunt discover boards" in out
+
+    newco = greenhouse.board_url(Company("x", "greenhouse", "newco", "https://x.invalid/"))
+    client = ProbeClient({newco: load_fixture("greenhouse_anthropic.json")})
+    monkeypatch.setattr(cli, "make_client", lambda: client)
+    assert main(run(home, "discover", "boards", json_mode=True)) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["checked"] == 2  # Anthropic is already listed, so it is skipped
+    assert [(c["employer"], c["platform"], c["board"]) for c in result["candidates"]] == [
+        ("Newco Inc", "greenhouse", "newco")
+    ]
+    assert main(run(home, "discover", "show")) == 0
+    shown = capsys.readouterr().out
+    assert "NOT proof" in shown and "companies add" in shown
+    assert stat.S_IMODE((home / "discover" / "candidates.json").stat().st_mode) == 0o600
+
+    # nothing was added by itself; the user's yes comes first
+    assert main(run(home, "companies", "check", json_mode=True)) == 0
+    assert json.loads(capsys.readouterr().out)["count"] == 3
+    args = ["companies", "add", "Newco", "greenhouse", "newco"]
+    capsys.readouterr()
+    assert main(run(home, *args)) == 1  # --careers-page is required: the employer's own page
+    assert "careers-page" in capsys.readouterr().err
+    ok = [*args, "--careers-page", "https://newco.example/careers"]
+    assert main(run(home, *ok)) == 0
+    capsys.readouterr()
+    assert main(run(home, "companies", "check", json_mode=True)) == 0
+    assert json.loads(capsys.readouterr().out)["count"] == 4
+    assert main(run(home, *ok)) == 1  # the same employer twice is refused
+
+
+def test_d5_a_title_word_on_a_file_without_titles_is_called_out(
+    home: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = write_csv(
+        tmp_path / "uscis.csv",
+        ["Fiscal Year", "Employer", "Initial Approval", "Continuing Approval", "State"],
+        [["2025", "Acme Corp", "3", "2", "NY"]],
+    )
+    assert main(run(home, "discover", "sponsors", str(path), "--title", "engineer")) == 0
+    assert "no job titles" in capsys.readouterr().out
+
+
+def test_d5_a_bad_sponsor_file_is_a_clean_error(
+    home: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = write_csv(tmp_path / "x.csv", ["Company"], [["Acme"]])
+    assert main(run(home, "discover", "sponsors", str(path))) == 1
+    assert "no employer column" in capsys.readouterr().err
+
+
+# ---------- spec section 18: pay, sponsorship and work authorization through the CLI ----------
+
+
+def test_v4_score_file_with_facts_is_saved_and_shown(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    synced(home, monkeypatch)
+    job_id = first_job_id(home)
+    entry = {
+        "job_id": job_id,
+        "score": 4,
+        "reason": "good python match",
+        "pay_low": 130_000,
+        "pay_high": 160_000,
+        "sponsorship": "yes",
+    }
+    assert main(run(home, "score", "save", str(scores_file(tmp_path, [entry])))) == 0
+    with Store(home / "jobhunt.db") as store:
+        saved = store.get_job_facts(job_id)
+    assert saved is not None and (saved["pay_low"], saved["sponsorship"]) == (130_000, "yes")
+    capsys.readouterr()
+    assert main(run(home, "job", "show", str(job_id), json_mode=True)) == 0
+    facts = json.loads(capsys.readouterr().out)["facts"]
+    assert facts["pay_source"] == "ai" and facts["sponsorship_source"] == "ai"
+
+
+@pytest.mark.parametrize(
+    ("extra", "fragment"),
+    [
+        ({"pay_low": 100_000}, "both pay_low and pay_high"),
+        ({"pay_low": 200_000, "pay_high": 100_000}, "higher than pay_high"),
+        ({"pay_low": 5, "pay_high": 10}, "yearly USD"),
+        ({"pay_low": "1", "pay_high": "2"}, "yearly USD"),
+        ({"sponsorship": "maybe"}, "must be one of"),
+        ({"salary": 1}, "optionally"),
+    ],
+)
+def test_v4_score_file_rejects_bad_facts(
+    home: Path,
+    tmp_path: Path,
+    extra: dict[str, Any],
+    fragment: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    entry = {"job_id": 1, "score": 3, "reason": "long enough reason", **extra}
+    assert main(run(home, "score", "save", str(scores_file(tmp_path, [entry])))) == 1
+    assert fragment in capsys.readouterr().err
+
+
+def test_v6_auth_commands(home: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(run(home, "profile", "auth-show", json_mode=True)) == 0
+    assert json.loads(capsys.readouterr().out)["type"] is None
+    assert main(run(home, "profile", "auth-set", "f1_opt", "--ends", "2099-01-01")) == 0
+    capsys.readouterr()
+    assert main(run(home, "profile", "auth-show", json_mode=True)) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["type"] == "f1_opt" and shown["ends"] == "2099-01-01" and shown["days_left"] > 0
+    assert main(run(home, "profile", "auth-set", "citizen", "--ends", "2099-01-01")) == 1
+    assert "no end date" in capsys.readouterr().err
+
+
+def test_v6_rank_drops_no_sponsorship_for_visa_holders_and_shows_columns(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    synced(home, monkeypatch)
+    plan_file = write_json(tmp_path / "p.json", plan_data(nodes=[node_all()]))
+    assert main(run(home, "plan", "set", str(plan_file))) == 0
+    with Store(home / "jobhunt.db") as store:
+        ids = [j["id"] for j in store.list_jobs()]
+    no_sponsor = {"job_id": ids[0], "score": 3, "reason": "long enough reason"}
+    no_sponsor["pay_low"], no_sponsor["pay_high"], no_sponsor["sponsorship"] = 90_000, 99_000, "no"
+    assert main(run(home, "score", "save", str(scores_file(tmp_path, [no_sponsor])))) == 0
+
+    capsys.readouterr()
+    assert main(run(home, "search", "rank", "--top", "500", json_mode=True)) == 0
+    before = json.loads(capsys.readouterr().out)
+    assert ids[0] in {r["id"] for r in before["ranked"]} and before["dropped"] == {}
+
+    assert main(run(home, "profile", "auth-set", "f1_opt", "--ends", "2099-01-01")) == 0
+    capsys.readouterr()
+    assert main(run(home, "search", "rank", "--top", "500", json_mode=True)) == 0
+    after = json.loads(capsys.readouterr().out)
+    assert ids[0] not in {r["id"] for r in after["ranked"]}
+    assert after["dropped"]["says it will not sponsor"] >= 1
+    assert after["work_authorization"]["type"] == "f1_opt"
+
+    capsys.readouterr()
+    assert main(run(home, "search", "rank", "--top", "5")) == 0
+    out = capsys.readouterr().out
+    assert "PAY" in out and "SPONSOR" in out and "Sponsorship rule: exclude_no" in out
+    assert "dropped: says it will not sponsor" in out
+
+
+def node_all() -> dict[str, Any]:
+    return {"id": "any", "weight": 1, "phrases": ["engineer", "manager", "account", "software"]}
+
+
+def test_k16_search_rank_drops_scam_postings_and_reports_why(
+    home: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    url = "https://job-boards.greenhouse.io/anthropic/jobs/{}"
+    filler = "We build software for small businesses and help customers every day. " * 10
+    good = Job(
+        "greenhouse", "Anthropic", "g1", "Python Engineer", "", url.format("g1"), url.format("g1"),
+        None, filler, None,
+    )  # fmt: skip
+    scam = Job(
+        "greenhouse", "Anthropic", "s1", "Python Engineer", "", url.format("s1"), url.format("s1"),
+        None, filler + "You will need to pay a training fee before you start.", None,
+    )  # fmt: skip
+    with Store(home / "jobhunt.db") as store:
+        store.upsert_jobs([good, scam])
+    plan = write_json(
+        tmp_path / "p.json",
+        {"version": 1, "nodes": [{"id": "role", "weight": 2, "phrases": ["python engineer"]}]},
+    )
+    assert main(run(home, "plan", "set", str(plan))) == 0
+    capsys.readouterr()
+    assert main(run(home, "search", "rank", "--top", "10", json_mode=True)) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert [r["title"] for r in out["ranked"]] == ["Python Engineer"]
+    assert len(out["ranked"]) == 1 and out["ranked"][0]["risk"] == "ok"
+    assert out["dropped"]["looks like a scam"] == 1
+
+
+def test_k26_apply_approve_refuses_without_yes_and_touches_nothing(
+    home: Path, job_id: int, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(run(home, "apply", "approve", str(job_id), json_mode=True)) == 1
+    error = json.loads(capsys.readouterr().err)["error"]
+    assert "--yes" in error["message"]
+    with Store(home / "jobhunt.db") as store:
+        assert store.state(job_id) == "picked"  # nothing moved

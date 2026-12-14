@@ -1,0 +1,10 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Practice: refused as spam</title></head><body>
+<div id="banner"></div>
+<form id="f"><input type="text" name="n"><button type="button" id="go">Submit application</button></form>
+<script>
+document.getElementById("go").addEventListener("click", () => {
+  document.getElementById("banner").innerHTML =
+    "<h3>We couldn\u2019t submit your application</h3><p>Your application submission was flagged as possible spam.</p>";
+});
+</script>
+</body></html>

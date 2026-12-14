@@ -696,6 +696,7 @@ def test_b9_there_is_no_public_method_that_clicks_submit():
         "wait_for_user_submit",
         "verify",
         "save_evidence",
+        "render_pdf",  # prints text we built to a PDF (spec 16); it never touches a form
     }
     assert callable(Browser._click_submit)
     for name in public:
@@ -763,3 +764,132 @@ def test_b10_default_guard_refuses_the_practice_server(tmp_path, base):
     b = Browser(tmp_path / "p")  # default guard = the real allowlist
     with pytest.raises(BlockedURL):
         b.open(f"{base}/greenhouse_like.html")
+
+
+# ---------------------------------------------------------------- M6: the tailored resume PDF
+
+
+def test_m6_render_pdf_makes_a_readable_pdf_with_only_the_chosen_text(
+    browser: Browser, tmp_path: Path
+) -> None:
+    from pypdf import PdfReader  # noqa: PLC0415 (only this test reads PDFs)
+    from test_master import MASTER, variant  # noqa: PLC0415
+
+    from jobhunt import master  # noqa: PLC0415
+
+    clean, _review = master.parse_variant(variant(), MASTER)
+    html = master.render_html(MASTER, clean)
+    dest = tmp_path / "Ada_Example_Resume.pdf"
+    browser.render_pdf(html, dest)
+    assert stat.S_IMODE(dest.stat().st_mode) == 0o600
+    text = "\n".join(page.extract_text() for page in PdfReader(dest).pages)
+    assert "Ada Example" in text
+    assert "Reduced report time by 30% by adding PostgreSQL indexes." in text
+    assert "Built an invoice API in FastAPI used by 40 clients." in text
+    assert "Backend Developer, Acme Corp" in text
+    assert "Cut report time" not in text  # the original of a reworded line
+    assert "Budget Tracker" not in text  # an omitted entry
+
+
+def test_b10_random_group_names_give_the_same_keys_and_hash_on_every_load(browser, base):
+    first = snap(browser, base, "ashby_random_names.html")
+    second = snap(browser, base, "ashby_random_names.html")
+    third = snap(browser, base, "ashby_random_names.html")
+    groups = [f for f in first.fields if f.kind == "radio"]
+    assert [f.key for f in groups] == [
+        "label:Which describes your U.S. person status?",
+        "label:Have you worked at PwC?",
+    ]
+    assert [f.key for f in first.fields] == [f.key for f in second.fields]
+    assert first.form_hash == second.form_hash == third.form_hash
+
+
+def test_b10_a_group_found_by_label_key_can_still_be_filled(browser, base):
+    snapshot = snap(browser, base, "ashby_random_names.html")
+    group = next(f for f in snapshot.fields if f.key.endswith("PwC?"))
+    outcome = browser.fill(group, "No")
+    assert outcome.ok, outcome.reason
+
+
+def test_b11_react_select_like_dropdown_fills_and_reads_back(browser, base):
+    # Typing "Bachelor's" (straight apostrophe) would empty this widget's own filtered list, and
+    # the chosen value is shown in a sibling of the input's wrapper, not beside the input.
+    snapshot = snap(browser, base, "react_select_like.html")
+    field = next(f for f in snapshot.fields if f.kind == "combobox")
+    outcome = browser.fill(field, "Bachelor's degree")
+    assert outcome.ok, outcome.reason
+    assert outcome.actual == "Bachelor’s Degree or Equivalent"
+
+
+def test_b11_a_value_that_no_option_matches_still_fails(browser, base):
+    snapshot = snap(browser, base, "react_select_like.html")
+    field = next(f for f in snapshot.fields if f.kind == "combobox")
+    outcome = browser.fill(field, "Wizard school")
+    assert not outcome.ok
+    assert "no option" in outcome.reason
+
+
+def test_b11_upload_is_confirmed_when_the_page_replaces_the_file_input(browser, base):
+    snapshot = snap(browser, base, "react_select_like.html")
+    field = next(f for f in snapshot.fields if f.kind == "file")
+    pdf = Path(__file__).parent / "fixtures" / "resume.pdf"
+    outcome = browser.upload(field, pdf)
+    assert outcome.ok, outcome.reason
+    assert outcome.actual == "resume.pdf"
+
+
+def test_b12_a_search_box_is_retried_with_shorter_queries(browser, base):
+    # The saved value carries ", USA", which this search does not know; "Springfield, IL" works.
+    snapshot = snap(browser, base, "react_select_like.html")
+    field = next(f for f in snapshot.fields if f.label.startswith("City"))
+    outcome = browser.fill(field, "Springfield, IL, USA")
+    assert outcome.ok, outcome.reason
+    assert outcome.actual == "Springfield, Illinois, United States"
+
+
+def test_b12_a_place_the_search_never_finds_still_fails(browser, base):
+    snapshot = snap(browser, base, "react_select_like.html")
+    field = next(f for f in snapshot.fields if f.label.startswith("City"))
+    outcome = browser.fill(field, "Atlantis, ZZ, USA")
+    assert not outcome.ok
+
+
+def test_b13_a_dropdown_with_no_matching_option_is_closed_again(browser, base):
+    # A menu left open covers the next field on a real form, and its click then times out.
+    snapshot = snap(browser, base, "react_select_like.html")
+    field = next(f for f in snapshot.fields if f.kind == "combobox")
+    assert not browser.fill(field, "Wizard school").ok
+    assert browser._page.locator("[role=option]:visible").count() == 0
+
+
+def test_b14_yes_no_buttons_are_read_as_a_question_and_never_submit_the_form(browser, base):
+    snapshot = snap(browser, base, "ashby_yesno.html")
+    field = next(f for f in snapshot.fields if f.kind == "radio")
+    assert (field.kind, field.required, field.options) == ("radio", True, ("Yes", "No"))
+    for answer in ("no", "Yes"):
+        outcome = browser.fill(field, answer)
+        assert outcome.ok, outcome.reason
+        assert outcome.actual.lower() == answer.lower()
+    assert browser._page.evaluate("window.submitted === true") is False
+
+
+def test_b15_a_search_box_titled_like_ashby_takes_a_choice_that_lands_in_the_input(browser, base):
+    snapshot = snap(browser, base, "ashby_yesno.html")
+    field = next(f for f in snapshot.fields if f.kind == "combobox")
+    assert field.label == "Location"
+    outcome = browser.fill(field, "Springfield")
+    assert outcome.ok, outcome.reason
+    assert outcome.actual == "Springfield, Illinois"
+
+
+def test_b16_verify_waits_for_a_site_that_answers_slowly(browser, base):
+    # Judging at once would report "unknown" and close the window while the send is in flight.
+    snap(browser, base, "slow_submit.html")
+    browser._page.click("#go")
+    assert browser.verify()[0] == "submitted"
+
+
+def test_b17_a_spam_refusal_is_rejected(browser, base):
+    snap(browser, base, "spam_flag.html")
+    browser._page.click("#go")
+    assert browser.verify()[0] == "rejected"

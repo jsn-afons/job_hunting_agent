@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
+from jobhunt import risk
 from jobhunt.models import Company, FillOutcome, FormField, FormSnapshot, Verdict
 
 if TYPE_CHECKING:
@@ -23,7 +24,10 @@ if TYPE_CHECKING:
 
 AUTO_MIN_SCORE_DEFAULT = 4
 DAILY_CAP_DEFAULT = 10
-PROVEN_REVIEW_SENDS = 5  # verified human-clicked sends needed on a platform before auto mode
+# Verified human-clicked sends needed on a platform before auto mode. 0 means none: the person
+# turned auto mode on themselves, and the scam, duplicate and daily-cap checks still apply. Raise it
+# with the setting `proven_required` to make auto mode wait until review mode has worked N times.
+PROVEN_REVIEW_SENDS = 0
 
 
 class GateClosed(RuntimeError):
@@ -108,12 +112,18 @@ def evaluate(
     live: FormSnapshot,
     outcomes: list[FillOutcome],
     now: datetime,
+    approved: bool = False,
 ) -> GateResult:
-    """Run all seven checks (never stopping at the first failure) and return them all."""
+    """Run all seven checks (never stopping at the first failure) and return them all.
+
+    ``approved`` is the person saying "send this one" for this single application. It replaces
+    the standing "auto mode is on" check; every other check still has to pass, so an approved
+    send is still refused for a scam, a duplicate, a captcha, a changed form and so on.
+    """
     job = store.get_job(job_id)
     checks = (
-        _check_auto_mode(store),
-        _check_trusted_and_proven(store, job, companies),
+        _check_approved() if approved else _check_auto_mode(store),
+        _check_trusted_and_proven(store, job, companies, now),
         _check_never_sent(store, job_id),
         _check_answers_complete(store, job_id, outcomes),
         _check_no_human_check(live),
@@ -131,7 +141,23 @@ def _check_auto_mode(store: Store) -> Check:
     return Check("auto_mode_on", on, detail, "review")
 
 
-def _check_trusted_and_proven(store: Store, job: dict, companies: list[Company]) -> Check:
+def proven_required(store: Store) -> tuple[int, str]:
+    """Verified review-mode sends a platform needs before auto mode (setting, else default)."""
+    return _int_setting(store, "proven_required", PROVEN_REVIEW_SENDS, 0, None)
+
+
+def _check_approved() -> Check:
+    return Check(
+        "auto_mode_on",
+        True,
+        "you approved this one application: the standing auto-mode switch is not needed",
+        "review",
+    )
+
+
+def _check_trusted_and_proven(
+    store: Store, job: dict, companies: list[Company], now: datetime
+) -> Check:
     name, platform = job["company"], job["source"]
     trusted = any(c.name == name and c.platform == platform for c in companies)
     if not trusted:
@@ -141,20 +167,29 @@ def _check_trusted_and_proven(store: Store, job: dict, companies: list[Company])
             f"{name} on {platform} is not in your trusted companies list: review mode",
             "review",
         )
-    proven = store.verified_review_sends(platform)
-    if proven < PROVEN_REVIEW_SENDS:
+    assessed = risk.assess(job, now=now)
+    if assessed.level == "scam":
         return Check(
             "trusted_and_proven",
             False,
-            f"only {proven} of {PROVEN_REVIEW_SENDS} verified review-mode sends on {platform} "
+            f"this posting looks like a scam ({assessed.summary}): not sending",
+            "blocked",
+        )
+    needed, note = proven_required(store)
+    proven = store.verified_review_sends(platform)
+    if proven < needed:
+        return Check(
+            "trusted_and_proven",
+            False,
+            f"only {proven} of {needed} verified review-mode sends on {platform} "
             "so far: send more yourself in review mode first",
             "review",
         )
+    detail = f"{name} is trusted, the posting looks genuine"
+    if needed:
+        detail += f" and {proven} review-mode sends on {platform} were verified"
     return Check(
-        "trusted_and_proven",
-        True,
-        f"{name} is trusted and {proven} review-mode sends on {platform} were verified",
-        "review",
+        "trusted_and_proven", True, "; ".join([detail, *([note] if note else [])]), "review"
     )
 
 

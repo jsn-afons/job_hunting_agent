@@ -14,14 +14,16 @@ This module never clicks anything itself: only gate.submit may do that.
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from jobhunt import gate, liveness, profile
+from jobhunt import gate, liveness, master
 from jobhunt.gate import BrowserLike, Check, GateResult
+from jobhunt.hosts import BlockedURL
 from jobhunt.models import Company, FillOutcome, FormField, FormSnapshot
 from jobhunt.store import SensitiveAnswer, check_not_sensitive, normalise_key
 
@@ -32,6 +34,40 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 BrowserFactory = Callable[[], AbstractContextManager[BrowserLike]]
+
+
+_GREENHOUSE_JOB = re.compile(
+    r"^https://(?:job-boards|boards)\.greenhouse\.io/(?P<board>[^/?#]+)/jobs/(?P<id>\d+)"
+)
+
+
+def greenhouse_embed_url(apply_url: str) -> str | None:
+    """The standalone form URL for a Greenhouse job, or None for any other URL.
+
+    Some employers make Greenhouse redirect the normal posting page to their own website, where
+    the form sits inside an iframe the agent cannot read. The embed URL always serves the same
+    form directly from an allowlisted host, so the redirect never happens.
+    """
+    match = _GREENHOUSE_JOB.match(apply_url)
+    if match is None:
+        return None
+    return (
+        "https://job-boards.greenhouse.io/embed/job_app"
+        f"?for={match.group('board')}&token={match.group('id')}"
+    )
+
+
+def open_form(browser: BrowserLike, job: dict[str, Any]) -> None:
+    """Open the application form. If the normal page redirects off the allowlist, use the embed."""
+    try:
+        browser.open(job["apply_url"])
+    except BlockedURL:
+        embed = greenhouse_embed_url(job["apply_url"])
+        if embed is None:
+            raise
+        logger.info("job %s redirected off the allowlist: using the embed form", job.get("id"))
+        browser.open(embed)
+
 
 _PREPARABLE = frozenset({"picked", "needs_info", "needs_human", "ready"})
 _SCOPES = ("global", "company", "job")
@@ -121,7 +157,7 @@ def prepare(
         warnings.append("could not tell whether the posting is still open: continuing anyway")
 
     with browser_factory() as browser:
-        browser.open(job["apply_url"])
+        open_form(browser, job)
         snapshot = browser.snapshot()
     store.save_snapshot(job_id, snapshot)
 
@@ -332,7 +368,14 @@ def fill(store: Store, home: Path, job_id: int, browser: BrowserLike) -> FillRes
     if saved is None or mapping is None:
         raise ApplyError(f"job {job_id} needs a prepared form and a mapping before filling")
 
-    browser.open(job["apply_url"])
+    resume_path: Path | None = None
+    if any("file" in entry for entry in mapping["fields"].values()):
+        try:  # decided before the browser opens: a pending tailored resume stops the fill
+            resume_path = master.resume_for_job(home, job_id)
+        except master.MasterError as exc:
+            raise ApplyError(str(exc)) from exc
+
+    open_form(browser, job)
     live = browser.snapshot()
     if live.form_hash != saved.form_hash:
         return FillResult(
@@ -355,8 +398,8 @@ def fill(store: Store, home: Path, job_id: int, browser: BrowserLike) -> FillRes
             continue
         elif field.kind == "unknown":
             outcomes.append(FillOutcome(key, False, "", "", _UNKNOWN_REASON))
-        elif "file" in entry:
-            outcomes.append(browser.upload(field, profile.resume_file(home)))
+        elif "file" in entry and resume_path is not None:
+            outcomes.append(browser.upload(field, resume_path))
         else:
             outcomes.append(_fill_answer(store, job, job_id, browser, field, entry))
 
@@ -368,7 +411,10 @@ def fill(store: Store, home: Path, job_id: int, browser: BrowserLike) -> FillRes
         state = "needs_human"
         message = "You need to step in: " + "; ".join(blockers) + "."
     else:
-        store.transition(job_id, "ready", "form filled and read back")
+        note = "form filled and read back"
+        if resume_path is not None:
+            note += f" (resume: {resume_path.name})"
+        store.transition(job_id, "ready", note)
         state = "ready"
         message = "The form is filled and checked. Review it, then click Submit yourself."
         if manual:
